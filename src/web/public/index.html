@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OpenCode Configurer</title>
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="shortcut icon" href="/favicon.ico" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="ambient-bg" aria-hidden="true">
+      <div class="ambient-orb ambient-orb-emerald"></div>
+      <div class="ambient-orb ambient-orb-cyan"></div>
+    </div>
+
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-icon-wrap">
+            <img src="/favicon.png" alt="OpenCode" class="brand-icon" />
+          </div>
+          <div>
+            <div class="brand-title">OpenCode</div>
+            <div class="brand-sub">External Provider Configurer</div>
+          </div>
+        </div>
+
+        <nav class="nav" aria-label="Primary">
+          <button class="nav-item active" data-view="providers" type="button">
+            <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="6" rx="2" />
+              <rect x="3" y="14" width="18" height="6" rx="2" />
+              <line x1="7" y1="7" x2="7.01" y2="7" />
+              <line x1="7" y1="17" x2="7.01" y2="17" />
+            </svg>
+            <span>Providers &amp; Models</span>
+          </button>
+          <button class="nav-item" data-view="add-provider" type="button">
+            <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 8v8M8 12h8" />
+            </svg>
+            <span>Add External Provider</span>
+          </button>
+          <button class="nav-item" data-view="backups" type="button">
+            <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              <path d="m9 12 2 2 4-4" />
+            </svg>
+            <span>Validation &amp; Backups</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <button id="btn-validate" class="btn btn-secondary btn-full" type="button">
+            <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m9 12 2 2 4-4" />
+              <circle cx="12" cy="12" r="9" />
+            </svg>
+            <span class="btn-label">Validate Config</span>
+          </button>
+          <button id="btn-reload" class="btn btn-secondary btn-full" type="button">
+            <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <polyline points="21 3 21 9 15 9" />
+            </svg>
+            <span class="btn-label">Reload OpenCode</span>
+          </button>
+          <div class="sidebar-status-wrap">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="sidebar-status" class="sidebar-status">Ready</span>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main-content">
+        <!-- View: Providers & Models -->
+        <section id="view-providers" class="view active">
+          <header class="view-header">
+            <div>
+              <h1>Providers &amp; Models</h1>
+              <p class="subtitle">
+                Manage custom APIs, models, and credentials without editing JSON files by hand.
+              </p>
+            </div>
+            <button id="btn-go-add" class="btn btn-primary" type="button">
+              <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+              <span class="btn-label">Add External Provider</span>
+            </button>
+          </header>
+
+          <div class="summary-bar" id="summary-bar"></div>
+          <div id="providers-list" class="providers-list"></div>
+          <div id="extra-auth-box" class="extra-auth-box"></div>
+        </section>
+
+        <!-- View: Add External Provider -->
+        <section id="view-add-provider" class="view">
+          <header class="view-header">
+            <div>
+              <h1>Add External Provider</h1>
+              <p class="subtitle">
+                Pick a preset or enter any OpenAI-compatible API endpoint, fetch models, test, and save.
+              </p>
+            </div>
+            <button id="btn-back-providers" class="btn btn-secondary" type="button">
+              <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m15 18-6-6 6-6" />
+              </svg>
+              <span class="btn-label">Back to Providers</span>
+            </button>
+          </header>
+
+          <div class="panel">
+            <div class="panel-header-line">
+              <span class="step-badge">01</span>
+              <div class="panel-title">Quick Preset</div>
+            </div>
+            <div id="preset-grid" class="preset-grid"></div>
+          </div>
+
+          <form id="add-provider-form" class="panel form-stack">
+            <div class="panel-header-line">
+              <span class="step-badge">02</span>
+              <div class="panel-title">Provider Details &amp; Authentication</div>
+            </div>
+
+            <div class="form-grid">
+              <label class="field">
+                <span>Display Name</span>
+                <input id="p-name" type="text" placeholder="e.g. Groq Cloud" required />
+              </label>
+
+              <label class="field">
+                <span>Provider ID (prefix in OpenCode)</span>
+                <input
+                  id="p-id"
+                  type="text"
+                  placeholder="e.g. groq"
+                  pattern="[A-Za-z0-9][A-Za-z0-9_-]*"
+                  required
+                />
+              </label>
+            </div>
+
+            <label class="field">
+              <span>Base URL</span>
+              <input
+                id="p-baseurl"
+                type="url"
+                placeholder="https://api.example.com/v1"
+                required
+              />
+            </label>
+
+            <div class="field">
+              <span>Authentication Method</span>
+              <div class="auth-mode-tabs" role="radiogroup" aria-label="Authentication Method">
+                <label class="radio-pill">
+                  <input type="radio" name="authMode" value="authJson" checked />
+                  <span class="radio-ui" aria-hidden="true"></span>
+                  <span class="radio-text">Save as OpenCode API key <em class="pill-tag">Recommended</em></span>
+                </label>
+                <label class="radio-pill">
+                  <input type="radio" name="authMode" value="envVar" />
+                  <span class="radio-ui" aria-hidden="true"></span>
+                  <span class="radio-text">Environment Variable <code>{env:VAR}</code></span>
+                </label>
+                <label class="radio-pill">
+                  <input type="radio" name="authMode" value="none" />
+                  <span class="radio-ui" aria-hidden="true"></span>
+                  <span class="radio-text">No API Key (Local)</span>
+                </label>
+              </div>
+            </div>
+
+            <div id="auth-input-key" class="field">
+              <span>API Key</span>
+              <div class="input-with-btn">
+                <input id="p-apikey" type="password" placeholder="Paste API key (registered as OpenCode API key)" />
+                <button id="btn-toggle-key" class="btn btn-secondary" type="button">
+                  <span class="btn-label">Show</span>
+                </button>
+              </div>
+            </div>
+
+            <div id="auth-input-env" class="field hidden">
+              <span>Windows Environment Variable Name</span>
+              <input id="p-envvar" type="text" placeholder="e.g. GROQ_API_KEY" />
+            </div>
+
+            <div class="divider"></div>
+            <div class="row-between">
+              <div>
+                <div class="panel-header-line" style="margin-bottom: 4px">
+                  <span class="step-badge">03</span>
+                  <div class="panel-title">Models</div>
+                </div>
+                <p class="hint">Fetch directly from <code>/models</code> or add models manually.</p>
+              </div>
+              <div class="btn-group">
+                <button id="btn-fetch-add-all" class="btn btn-primary" type="button">
+                  <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="7 10 12 15 17 10" />
+                    <line x1="12" y1="15" x2="12" y2="3" />
+                  </svg>
+                  <span class="btn-label">Fetch &amp; Add All</span>
+                </button>
+                <button id="btn-fetch-add-free" class="btn btn-secondary btn-tint-free" type="button">
+                  <span class="btn-label">Fetch Free Only</span>
+                </button>
+                <button id="btn-fetch-add-paid" class="btn btn-secondary btn-tint-paid" type="button">
+                  <span class="btn-label">Fetch Paid Only</span>
+                </button>
+                <button id="btn-fetch-models" class="btn btn-secondary" type="button">
+                  <span class="btn-label">Fetch /models</span>
+                </button>
+                <button id="btn-add-manual-model" class="btn btn-secondary" type="button">
+                  <span class="btn-label">+ Manual Model</span>
+                </button>
+              </div>
+            </div>
+
+            <div id="fetched-models-drawer" class="fetched-drawer hidden">
+              <div class="row-between" style="margin-bottom: 10px">
+                <div class="btn-group" style="align-items: center">
+                  <input
+                    id="fetched-search"
+                    type="text"
+                    placeholder="Filter fetched models (or thinking, image, video)..."
+                    class="compact-input"
+                  />
+                  <div id="fetched-tier-tabs" class="tier-tabs"></div>
+                </div>
+                <div class="btn-group">
+                  <button id="btn-select-all-fetched" class="btn btn-secondary btn-sm" type="button">
+                    <span class="btn-label">Select Shown</span>
+                  </button>
+                  <button id="btn-add-all-fetched" class="btn btn-primary btn-sm" type="button">
+                    <span class="btn-label">Add All (0)</span>
+                  </button>
+                  <button id="btn-add-free-fetched" class="btn btn-secondary btn-sm btn-tint-free" type="button">
+                    <span class="btn-label">Add Free (0)</span>
+                  </button>
+                  <button id="btn-add-paid-fetched" class="btn btn-secondary btn-sm btn-tint-paid" type="button">
+                    <span class="btn-label">Add Paid (0)</span>
+                  </button>
+                  <button id="btn-add-selected-fetched" class="btn btn-secondary btn-sm" type="button">
+                    <span class="btn-label">Add Selected</span>
+                  </button>
+                  <button id="btn-close-fetched" class="btn btn-secondary btn-sm" type="button">
+                    <span class="btn-label">Close</span>
+                  </button>
+                </div>
+              </div>
+              <div id="fetched-drawer-note" class="hint" style="margin-bottom: 8px"></div>
+              <div id="fetched-models-list" class="fetched-list"></div>
+            </div>
+
+            <div id="form-models-toolbar" class="row-between hidden" style="margin-top: 4px">
+              <div class="btn-group" style="align-items: center">
+                <span id="form-models-count" class="badge badge-blue">0 models</span>
+                <input
+                  id="form-models-filter"
+                  type="text"
+                  placeholder="Filter queued models..."
+                  class="compact-input"
+                />
+              </div>
+              <button id="btn-clear-form-models" class="btn btn-sm btn-danger" type="button">
+                <span class="btn-label">Clear All</span>
+              </button>
+            </div>
+
+            <div id="form-models-list" class="form-models-list"></div>
+
+            <label class="checkbox-row switch-row">
+              <input id="p-set-default" type="checkbox" />
+              <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+              <span>Set the first model as OpenCode's default model</span>
+            </label>
+
+            <label class="checkbox-row switch-row">
+              <input id="p-desktop-labels" type="checkbox" checked />
+              <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+              <span>Include bracket tags in OpenCode Desktop names (e.g. <code>[FREE · thinking · vision]</code>)</span>
+            </label>
+
+            <div id="test-result-box" class="result-banner hidden"></div>
+
+            <div class="form-actions">
+              <button id="btn-test-before-save" class="btn btn-secondary" type="button">
+                <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                </svg>
+                <span class="btn-label">Test Connection</span>
+              </button>
+              <button id="btn-save-provider" class="btn btn-primary" type="submit">
+                <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+                  <polyline points="17 21 17 13 7 13 7 21" />
+                  <polyline points="7 3 7 8 15 8" />
+                </svg>
+                <span class="btn-label">Save &amp; Validate Provider</span>
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <!-- View: Validation & Backups -->
+        <section id="view-backups" class="view">
+          <header class="view-header">
+            <div>
+              <h1>Validation &amp; Backups</h1>
+              <p class="subtitle">
+                Every edit creates a snapshot automatically and validates against <code>opencode debug config</code>.
+              </p>
+            </div>
+            <div class="btn-group">
+              <button id="btn-run-validate" class="btn btn-secondary" type="button">
+                <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m9 12 2 2 4-4" />
+                  <circle cx="12" cy="12" r="9" />
+                </svg>
+                <span class="btn-label">Run Validation</span>
+              </button>
+              <button id="btn-run-reload" class="btn btn-primary" type="button">
+                <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                  <polyline points="21 3 21 9 15 9" />
+                </svg>
+                <span class="btn-label">Reload OpenCode</span>
+              </button>
+            </div>
+          </header>
+
+          <div id="paths-panel" class="panel"></div>
+          <div id="backups-list" class="panel"></div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Modal Container -->
+    <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="modal-title">Modal</h2>
+          <button id="modal-close" class="icon-btn" type="button" aria-label="Close">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+        <div id="modal-body" class="modal-body"></div>
+      </div>
+    </div>
+
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

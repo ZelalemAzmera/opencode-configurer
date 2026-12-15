@@ -1,0 +1,169 @@
+# OpenCode Configurer
+
+A zero-dependency cross-platform (**Linux**, **macOS**, **Windows**) Web UI & Terminal CLI for managing external OpenAI-compatible AI providers, models, API keys, pricing/capability badges, automatic model syncing, and OpenCode Desktop UI enhancements without editing JSON files by hand.
+
+---
+
+## Features
+
+- **Dual Interface (Web UI & Terminal CLI)**
+  - **Web App (`http://127.0.0.1:3847`):** OLED dark glassmorphic dashboard with one-click provider presets (OpenRouter, NVIDIA NIM, Groq, Together AI, DeepSeek, Ollama, LM Studio, or any custom `/v1` endpoint), live connection tests, and interactive model filters.
+  - **Interactive Terminal CLI:** Full keyboard-driven wizards plus quick status and validation flags (`--status`, `--validate`).
+- **Full OpenCode Schema Support (`opencode.json` & `opencode.jsonc`)**
+  - Safely reads and writes both **V2** (`opencode.json`) and **V1** (`opencode.jsonc` with comments/trailing commas).
+  - Enriches every model entry with native `capabilities.input/output`, `modalities`, `attachment`, `reasoning`, `tool_call`, `limit`, and `cost`.
+  - Automatic schema validation via `opencode debug config` with instant rollback on validation failure and automatic timestamped backups in `.configurer-backups/`.
+- **Clean Auth Integration**
+  - Stores API keys properly as native OpenCode API credentials (`auth.json` + OpenCode live auth DB), as `{env:VAR_NAME}` environment references, or keyless for local endpoints (Ollama / LM Studio).
+- **Smart Free/Paid & Model Nature Detection**
+  - Automatically detects pricing tier (**Free** / **Paid**) from `/models` pricing metadata, model suffixes (`:free`, `(free)`), host heuristics, and non-destructive billing-lock probing.
+  - Classifies model capabilities into badges: `thinking`, `vision`, `image`, `video`, `audio`, `embedding`, and `code`.
+  - One-click **Fetch & Add All**, **+ Free Only**, and **+ Paid Only** actions.
+- **Automatic Provider Sync**
+  - Keeps your local model list synced with each provider's upstream `/models` endpoint — automatically adding newly released models and removing deprecated/deleted models.
+  - Fail-safe: never deletes local models if an upstream request fails or returns an empty list, and prunes old auto-sync backups automatically.
+- **OpenCode Desktop UI Integration (Reversible ASAR Enhancement)**
+  - **Native Pill Chips:** Displays compact boxed pills (`Free`, `Paid`, `Thinking`, `Vision`, `Image`, `Video`, `Audio`, `Embed`, `Code`) inside OpenCode Desktop's Model Selector, Command Palette, Manage Models list, and composer bar (with an optional `[FREE · thinking · vision]` bracket-text fallback mode).
+  - **Manage Models Bulk Free/Paid Toggles:** Adds **Enable all free models**, **Disable all free models**, **Enable all paid models**, and **Disable all paid models** directly inside every provider's `...` menu in OpenCode Desktop.
+  - **Rule-Aware Auto-Visibility:** Remembers your per-provider Free/Paid/All choices so newly synced models automatically follow your chosen visibility rule without losing any manual per-model overrides.
+
+---
+
+## Requirements
+
+- **Node.js `>= 20.0.0`** (uses built-in Node ESM APIs only — **no `npm install` dependencies required**).
+- **OpenCode CLI** (`opencode`) in `PATH` (or `$HOME/.opencode/bin/opencode` / `$HOME/.local/bin/opencode` / `OPENCODE_BIN`) for schema validation, reload, and credential sync.
+- *(Optional)* **OpenCode Desktop** for native pill tags, Free/Paid bulk controls, and launch-time auto-sync.
+
+---
+
+## Quick Start
+
+### Clone
+
+```bash
+git clone https://github.com/ZelalemAzmera/opencode-configurer.git
+cd opencode-configurer
+```
+
+### Run Web UI
+
+- **Linux / macOS:**
+  ```bash
+  npm run web
+  # or
+  ./scripts/opencode-configurer-web.sh
+  ```
+- **Windows:**
+  ```powershell
+  npm run web
+  # or double-click / run:
+  .\opencode-configurer-web.cmd
+  ```
+
+By default the Web UI starts on `http://127.0.0.1:3847` (automatically increments port if `3847` is busy, or override with `PORT=4000 npm run web`). Pass `--no-open` to skip launching a browser tab automatically.
+
+### Run Terminal CLI
+
+```bash
+npm start
+# Quick flags:
+node bin/cli.mjs --status
+node bin/cli.mjs --validate
+```
+
+### Global Install (Optional)
+
+Link the binaries globally on Linux, macOS, or Windows:
+
+```bash
+npm link
+opencode-configurer-web   # Starts Web UI
+opencode-configurer       # Starts CLI
+```
+
+---
+
+## Linux Configuration & OpenCode Desktop Notes
+
+OpenCode Configurer works natively on Linux and follows XDG Base Directory conventions:
+
+| Item | Default Path | Override Env Variable |
+|---|---|---|
+| OpenCode Configs (`opencode.json`, `opencode.jsonc`) | `${XDG_CONFIG_HOME:-~/.config}/opencode/` | `XDG_CONFIG_HOME` |
+| Auth Store (`auth.json`) | `${XDG_DATA_HOME:-~/.local/share}/opencode/` | `XDG_DATA_HOME` |
+| OpenCode CLI Binary | `opencode` in `PATH`, `~/.opencode/bin/opencode`, `~/.local/bin/opencode`, `/usr/local/bin/opencode` | `OPENCODE_BIN` |
+| OpenCode Desktop ASAR | Probes `/opt/OpenCode/resources/app.asar`, `/usr/lib/opencode/resources/app.asar`, `~/.local/share/opencode-desktop/resources/app.asar`, etc. | `OPENCODE_DESKTOP_ASAR` |
+
+### Patching OpenCode Desktop on Linux
+
+1. Close OpenCode Desktop completely so `app.asar` is not in use.
+2. Open the Configurer Web UI (`npm run web`) and click **Enable Native Desktop Pills** (or choose the Desktop Indicators menu in `npm start`).
+   - If your Linux package installed OpenCode Desktop under a root-owned path like `/opt/OpenCode/resources/app.asar`, run the Configurer with elevated write permissions for the one-time patch step (or point `OPENCODE_DESKTOP_ASAR` to a user-owned extract):
+     ```bash
+     sudo -E node bin/cli.mjs
+     ```
+     *(Preserve `-E` / environment or pass `--` paths carefully if your user home differs from `root`; or `sudo chown` only `resources/app.asar*` if desired.)*
+3. Original bytes are always backed up to `<asarPath>.configurer-orig` before modifying anything, and can be reverted anytime via **Restore Desktop UI** (Web UI or CLI).
+4. Future OpenCode Desktop updates replace `app.asar` with the new release; simply click **Enable / Upgrade Native Desktop Pills** once after an update.
+
+---
+
+## How Automatic Sync & Visibility Rules Work
+
+When **Auto-Sync** is enabled (ON by default):
+
+1. **Startup Sync (OpenCode Desktop):** Runs when OpenCode Desktop launches before the OpenCode backend sidecar reads config (bounded by a `3.8s` startup race so offline launches never hang).
+2. **Background Timer:** Runs every **10 minutes** while OpenCode Desktop or the Web UI server is open, and reloads OpenCode automatically when models are added or removed.
+3. **On-Demand Refresh:** Checks if metadata is stale (`> 3 minutes`) when opening the model selector or Manage Models in Desktop, or anytime you click **Sync Now** in the Web UI / run **Auto-Sync** in the CLI.
+4. **Rule Preservation:**
+   - Any model toggled individually stays exactly as you set it.
+   - Provider-level actions in Desktop's **Manage models** `...` menu (*Enable all*, *Disable all*, *Enable/Disable all free models*, *Enable/Disable all paid models*) are recorded in `.configurer-metadata.json` (`settings.providerRules`) so newly synced models automatically match your rule (e.g., new free models appear enabled while new paid models stay hidden).
+
+---
+
+## Project Structure
+
+```text
+.
+├── bin/
+│   ├── cli.mjs                    # Terminal CLI entrypoint (`opencode-configurer`)
+│   └── web.mjs                    # Local Web server entrypoint (`opencode-configurer-web`)
+├── scripts/
+│   ├── opencode-configurer.sh     # Linux / macOS CLI launcher
+│   └── opencode-configurer-web.sh # Linux / macOS Web UI launcher
+├── src/
+│   ├── cli/
+│   │   ├── ui.mjs                 # Terminal colors, menus & prompts
+│   │   └── wizards.mjs            # Interactive provider, auth, sync & backup wizards
+│   ├── core/
+│   │   ├── configStore.mjs        # V1/V2 config & auth store, backups, metadata & rules
+│   │   ├── desktopPatcher.mjs     # Cross-platform OpenCode Desktop ASAR patcher & restore
+│   │   ├── jsonc.mjs              # Lightweight JSONC parser
+│   │   ├── modelClassifier.mjs    # Free/Paid tier & model nature detection + label helpers
+│   │   ├── opencodeCli.mjs        # OpenCode binary discovery, validation, reload & auth bridge
+│   │   ├── paths.mjs              # Cross-platform config/data path resolution (XDG-aware)
+│   │   ├── presets.mjs            # Built-in provider presets & alias deduplication
+│   │   ├── providerClient.mjs     # `/models` fetching, connection tests & billing probes
+│   │   └── providerSync.mjs       # Upstream `/models` diff & safe reconciliation engine
+│   └── web/
+│       ├── server.mjs             # Zero-dependency Node HTTP API + static server
+│       └── public/                # Frontend UI (`index.html`, `styles.css`, `app.js`, icons)
+├── tests/                         # Node built-in test runner suite (`node --test`)
+├── opencode-configurer.cmd        # Windows CLI launcher
+├── opencode-configurer-web.cmd    # Windows Web UI launcher
+├── .gitattributes                 # Enforces LF for scripts/source (POSIX safe) and CRLF for `.cmd`
+├── .gitignore
+├── package.json
+└── README.md
+```
+
+---
+
+## Development & Tests
+
+Run the full test suite using Node's native test runner:
+
+```bash
+npm test
+```

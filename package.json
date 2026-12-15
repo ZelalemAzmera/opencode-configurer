@@ -1,0 +1,49 @@
+{
+  "name": "opencode-configurer",
+  "version": "0.1.0",
+  "description": "Cross-platform Terminal & Web UI configurator for managing external AI providers, models, credentials, auto-sync, and OpenCode Desktop indicators",
+  "type": "module",
+  "bin": {
+    "opencode-configurer": "./bin/cli.mjs",
+    "opencode-configurer-web": "./bin/web.mjs"
+  },
+  "scripts": {
+    "start": "node bin/cli.mjs",
+    "web": "node bin/web.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "keywords": [
+    "opencode",
+    "ai",
+    "llm",
+    "openai-compatible",
+    "nvidia-nim",
+    "openrouter",
+    "cli",
+    "web-ui"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ZelalemAzmera/opencode-configurer.git"
+  },
+  "homepage": "https://github.com/ZelalemAzmera/opencode-configurer#readme",
+  "bugs": {
+    "url": "https://github.com/ZelalemAzmera/opencode-configurer/issues"
+  },
+  "os": [
+    "win32",
+    "linux",
+    "darwin"
+  ],
+  "files": [
+    "bin/",
+    "scripts/",
+    "src/",
+    "opencode-configurer.cmd",
+    "opencode-configurer-web.cmd",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
