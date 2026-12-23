@@ -39,6 +39,7 @@
     "bin/",
     "scripts/",
     "src/",
+    "assets/",
     "opencode-configurer.cmd",
     "opencode-configurer-web.cmd",
     "README.md"

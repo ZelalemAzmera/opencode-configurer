@@ -85,6 +85,7 @@ export async function syncProvider({
   const remote = await fetchRemoteModels({
     baseURL: provider.baseURL,
     apiKey,
+    apiFormat: provider.apiFormat || 'openai',
     timeoutMs,
     probeUnknown: false,
     fetchImpl,
@@ -122,6 +123,7 @@ export async function syncProvider({
       const probeRes = await probeUnknownModelTiers({
         baseURL: provider.baseURL,
         apiKey,
+        apiFormat: provider.apiFormat || 'openai',
         models: newUnknown,
         maxProbe,
         timeoutMs: Math.min(timeoutMs, 6000),

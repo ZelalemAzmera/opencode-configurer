@@ -140,3 +140,43 @@ test('probeUnknownModelTiers marks remaining untagged non-chat models paid on bi
   assert.equal(byId.get('tts-model').pricingTier, 'paid');
   assert.ok(byId.get('tts-model').natures.includes('audio'));
 });
+
+test('fetchRemoteModels and testProviderConnection support Anthropic-Compatible endpoints (/v1/models + /v1/messages)', async () => {
+  const seen = [];
+  const fakeFetch = async (url, init) => {
+    seen.push({ url, headers: init.headers, method: init.method });
+    if (url === 'https://claude.proxy.local/v1/models') {
+      assert.equal(init.headers['x-api-key'], 'sk-ant-test');
+      assert.equal(init.headers['anthropic-version'], '2023-06-01');
+      return new Response(
+        JSON.stringify({
+          data: [{ id: 'claude-sonnet-4-5', display_name: 'Claude Sonnet 4.5', type: 'model' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url === 'https://claude.proxy.local/v1/messages') {
+      const body = JSON.parse(init.body);
+      assert.equal(body.model, 'claude-sonnet-4-5');
+      return new Response(
+        JSON.stringify({ content: [{ type: 'text', text: 'OK from Claude' }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const res = await testProviderConnection({
+    baseURL: 'https://claude.proxy.local/v1',
+    apiKey: 'sk-ant-test',
+    modelId: 'claude-sonnet-4-5',
+    apiFormat: 'anthropic',
+    fetchImpl: fakeFetch,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.stage, 'chat');
+  assert.equal(res.modelCount, 1);
+  assert.equal(res.replyPreview, 'OK from Claude');
+  assert.equal(seen.length, 2);
+});

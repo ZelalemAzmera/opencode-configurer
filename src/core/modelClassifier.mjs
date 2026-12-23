@@ -130,9 +130,63 @@ const KNOWN_DESKTOP_TOKENS = new Set([
   'video',
   'audio',
   'embedding',
+  'embed',
   'code',
   'text',
 ]);
+
+const CLEAN_TAG_LABELS = {
+  FREE: 'Free',
+  PAID: 'Paid',
+  thinking: 'Thinking',
+  vision: 'Vision',
+  image: 'Image',
+  video: 'Video',
+  audio: 'Audio',
+  embedding: 'Embed',
+  code: 'Code',
+  text: 'Text',
+};
+
+const ICON_PILL_TOKENS = {
+  FREE: '🆓',
+  PAID: '💎',
+  thinking: '🧠',
+  vision: '👁️',
+  image: '🖼️',
+  video: '🎬',
+  audio: '🔊',
+  embedding: '📐',
+  code: '⌨️',
+  text: '💬',
+};
+
+export const BADGE_GLYPH_CHARS = {
+  FREE: '\uF8F0',
+  PAID: '\uF8F1',
+  thinking: '\uF8F2',
+  vision: '\uF8F3',
+  image: '\uF8F4',
+  video: '\uF8F5',
+  audio: '\uF8F6',
+  embedding: '\uF8F7',
+  code: '\uF8F8',
+  text: '\uF8F9',
+};
+
+const BADGE_GLYPH_STRIP_RE = /(?:\s+·\s+|\s+)(?:[\uF8F0-\uF8F9\uE100-\uE109]|[\u{1FB10}-\u{1FB19}])+(?:\s+(?:[\uF8F0-\uF8F9\uE100-\uE109]|[\u{1FB10}-\u{1FB19}])+)*\s*$/u;
+
+const KNOWN_ICON_PILLS = new Set(Object.values(ICON_PILL_TOKENS));
+
+export function normalizeDesktopLabelStyle(styleOrEnabled) {
+  if (styleOrEnabled === true) return 'brackets';
+  if (styleOrEnabled === false || styleOrEnabled === 'none' || styleOrEnabled === 'off') return 'none';
+  if (styleOrEnabled === 'pills' || styleOrEnabled === 'colr') return 'pills';
+  if (styleOrEnabled === 'clean' || styleOrEnabled === 'icons' || styleOrEnabled === 'brackets') {
+    return styleOrEnabled;
+  }
+  return 'clean';
+}
 
 export function buildDesktopLabelTokens({ pricingTier = 'unknown', natures = [] } = {}) {
   const tokens = [];
@@ -142,33 +196,73 @@ export function buildDesktopLabelTokens({ pricingTier = 'unknown', natures = [] 
   if (Array.isArray(natures)) {
     for (const n of natures) {
       const clean = String(n ?? '').trim().toLowerCase();
-      if (!clean || clean === 'text') continue;
+      if (!clean) continue;
       if (!tokens.includes(clean)) tokens.push(clean);
     }
+  }
+  if (tokens.length === 0) {
+    tokens.push('text');
   }
   return tokens;
 }
 
+function isLabelSegment(seg) {
+  const trimmed = String(seg ?? '').trim();
+  if (!trimmed) return false;
+  if (KNOWN_DESKTOP_TOKENS.has(trimmed.toLowerCase())) return true;
+  const wsParts = trimmed.split(/\s+/).filter(Boolean);
+  return wsParts.length > 0 && wsParts.every((p) => KNOWN_ICON_PILLS.has(p));
+}
+
 export function stripDesktopLabels(name) {
-  const raw = String(name ?? '').trim();
-  const match = raw.match(/^(.*?)\s+\[([^\]]+)\]\s*$/);
-  if (!match) return raw;
-  const parts = match[2]
-    .split(/[·|,]+/)
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  if (parts.length > 0 && parts.every((p) => KNOWN_DESKTOP_TOKENS.has(p))) {
-    return match[1].trim();
+  let raw = String(name ?? '').trim();
+
+  // Strip trailing Color Pill COLR font glyphs (e.g. `Model \uF8F0 \uF8F3`)
+  while (BADGE_GLYPH_STRIP_RE.test(raw)) {
+    raw = raw.replace(BADGE_GLYPH_STRIP_RE, '').trim();
   }
+
+  // Strip trailing `[Free] [Vision] [Thinking]` or `[FREE · thinking · ...]` bracket labels if present
+  while (true) {
+    const bracketMatch = raw.match(/^(.*?)\s+\[([^\]]+)\]\s*$/);
+    if (!bracketMatch) break;
+    const parts = bracketMatch[2]
+      .split(/[·|,]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (parts.length > 0 && parts.every((p) => KNOWN_DESKTOP_TOKENS.has(p))) {
+      raw = bracketMatch[1].trim();
+      continue;
+    }
+    break;
+  }
+
+  // Strip trailing `· Free · Vision · Thinking` or legacy `· 🆓 👁️` segments
+  const dotParts = raw.split(/\s+·\s+/);
+  while (dotParts.length > 1 && isLabelSegment(dotParts[dotParts.length - 1])) {
+    dotParts.pop();
+  }
+  raw = dotParts.join(' · ').trim();
+
   return raw;
 }
 
-export function formatDesktopModelName(name, meta = {}, enabled = true) {
+export function formatDesktopModelName(name, meta = {}, styleOrEnabled = true) {
   const baseName = stripDesktopLabels(name);
   if (!baseName) return baseName;
-  if (!enabled) return baseName;
+  const style = normalizeDesktopLabelStyle(styleOrEnabled);
+  if (style === 'none') return baseName;
   const tokens = buildDesktopLabelTokens(meta);
   if (tokens.length === 0) return baseName;
+  if (style === 'pills' || style === 'clean') {
+    const cleanLabels = tokens.map((t) => CLEAN_TAG_LABELS[t] ?? t);
+    return `${baseName} · ${cleanLabels.join(' · ')}`;
+  }
+  if (style === 'icons') {
+    const icons = tokens.map((t) => ICON_PILL_TOKENS[t]).filter(Boolean);
+    if (icons.length === 0) return baseName;
+    return `${baseName} · ${icons.join(' ')}`;
+  }
   return `${baseName} [${tokens.join(' · ')}]`;
 }
 

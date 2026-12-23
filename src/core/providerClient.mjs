@@ -4,15 +4,54 @@ function normalizeBaseUrl(baseURL) {
   return String(baseURL ?? '').trim().replace(/\/+$/, '');
 }
 
-function buildAuthHeaders(apiKey) {
+function buildAuthHeaders(apiKey, apiFormat = 'openai') {
   const headers = {
     Accept: 'application/json',
     'Content-Type': 'application/json',
   };
+  if (apiFormat === 'anthropic') {
+    headers['anthropic-version'] = '2023-06-01';
+    if (apiKey && apiKey.trim()) {
+      headers['x-api-key'] = apiKey.trim();
+    }
+    return headers;
+  }
   if (apiKey && apiKey.trim()) {
     headers.Authorization = `Bearer ${apiKey.trim()}`;
   }
   return headers;
+}
+
+function resolveProtocolPaths(root, apiFormat = 'openai') {
+  const hasV1 = /\/v\d+$/i.test(root);
+  if (apiFormat === 'anthropic') {
+    return {
+      modelsUrls: hasV1 ? [`${root}/models`] : [`${root}/v1/models`, `${root}/models`],
+      chatUrl: hasV1 ? `${root}/messages` : `${root}/v1/messages`,
+      makeChatBody: (modelId, content, maxTokens) => ({
+        model: modelId,
+        max_tokens: maxTokens,
+        messages: [{ role: 'user', content }],
+      }),
+      extractReply: (parsed) => {
+        if (Array.isArray(parsed?.content)) {
+          return parsed.content.find((c) => c?.type === 'text')?.text ?? '';
+        }
+        return parsed?.choices?.[0]?.message?.content ?? '';
+      },
+    };
+  }
+  return {
+    modelsUrls: [`${root}/models`],
+    chatUrl: `${root}/chat/completions`,
+    makeChatBody: (modelId, content, maxTokens) => ({
+      model: modelId,
+      messages: [{ role: 'user', content }],
+      max_tokens: maxTokens,
+      temperature: 0,
+    }),
+    extractReply: (parsed) => parsed?.choices?.[0]?.message?.content ?? '',
+  };
 }
 
 function extractModelsList(payload, baseURL = '') {
@@ -37,6 +76,7 @@ function extractModelsList(payload, baseURL = '') {
 export async function probeUnknownModelTiers({
   baseURL,
   apiKey = '',
+  apiFormat = 'openai',
   models = [],
   concurrency = 6,
   maxProbe = 60,
@@ -47,6 +87,7 @@ export async function probeUnknownModelTiers({
   if (!root || !Array.isArray(models) || models.length === 0) {
     return { models, probedCount: 0 };
   }
+  const proto = resolveProtocolPaths(root, apiFormat);
 
   const unknownIndices = [];
   for (let i = 0; i < models.length; i++) {
@@ -71,14 +112,10 @@ export async function probeUnknownModelTiers({
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
-          const res = await fetchImpl(`${root}/chat/completions`, {
+          const res = await fetchImpl(proto.chatUrl, {
             method: 'POST',
-            headers: buildAuthHeaders(apiKey),
-            body: JSON.stringify({
-              model: model.id,
-              messages: [{ role: 'user', content: 'hi' }],
-              max_tokens: 1,
-            }),
+            headers: buildAuthHeaders(apiKey, apiFormat),
+            body: JSON.stringify(proto.makeChatBody(model.id, 'hi', 1)),
             signal: controller.signal,
           });
           const text = await res.text();
@@ -116,6 +153,7 @@ export async function probeUnknownModelTiers({
 export async function fetchRemoteModels({
   baseURL,
   apiKey = '',
+  apiFormat = 'openai',
   timeoutMs = 15000,
   probeUnknown = false,
   maxProbe = 60,
@@ -128,15 +166,20 @@ export async function fetchRemoteModels({
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const proto = resolveProtocolPaths(root, apiFormat);
 
   try {
-    const res = await fetchImpl(`${root}/models`, {
-      method: 'GET',
-      headers: buildAuthHeaders(apiKey),
-      signal: controller.signal,
-    });
-
-    const text = await res.text();
+    let res = null;
+    let text = '';
+    for (const candidateUrl of proto.modelsUrls) {
+      res = await fetchImpl(candidateUrl, {
+        method: 'GET',
+        headers: buildAuthHeaders(apiKey, apiFormat),
+        signal: controller.signal,
+      });
+      text = await res.text();
+      if (res.ok || res.status !== 404) break;
+    }
     let parsed = null;
     try {
       parsed = text ? JSON.parse(text) : null;
@@ -160,6 +203,7 @@ export async function fetchRemoteModels({
       const probeRes = await probeUnknownModelTiers({
         baseURL: root,
         apiKey,
+        apiFormat,
         models,
         maxProbe,
         fetchImpl,
@@ -181,10 +225,11 @@ export async function testProviderConnection({
   baseURL,
   apiKey = '',
   modelId = '',
+  apiFormat = 'openai',
   timeoutMs = 15000,
   fetchImpl = globalThis.fetch,
 }) {
-  const modelsResult = await fetchRemoteModels({ baseURL, apiKey, timeoutMs, fetchImpl });
+  const modelsResult = await fetchRemoteModels({ baseURL, apiKey, apiFormat, timeoutMs, fetchImpl });
 
   if (!modelId) {
     return {
@@ -198,19 +243,15 @@ export async function testProviderConnection({
   }
 
   const root = normalizeBaseUrl(baseURL);
+  const proto = resolveProtocolPaths(root, apiFormat);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const res = await fetchImpl(`${root}/chat/completions`, {
+    const res = await fetchImpl(proto.chatUrl, {
       method: 'POST',
-      headers: buildAuthHeaders(apiKey),
-      body: JSON.stringify({
-        model: modelId,
-        messages: [{ role: 'user', content: 'Reply with OK' }],
-        max_tokens: 16,
-        temperature: 0,
-      }),
+      headers: buildAuthHeaders(apiKey, apiFormat),
+      body: JSON.stringify(proto.makeChatBody(modelId, 'Reply with OK', 16)),
       signal: controller.signal,
     });
 
@@ -234,7 +275,7 @@ export async function testProviderConnection({
       };
     }
 
-    const content = parsed?.choices?.[0]?.message?.content ?? '';
+    const content = proto.extractReply(parsed);
     return {
       ok: true,
       stage: 'chat',

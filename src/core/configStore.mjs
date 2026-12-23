@@ -8,10 +8,12 @@ import {
   extractCostValues,
   extractModalitiesFromNatures,
   formatDesktopModelName,
+  normalizeDesktopLabelStyle,
   stripDesktopLabels,
 } from './modelClassifier.mjs';
 import { createLiveAuthBridge } from './opencodeCli.mjs';
 import { resolveOpenCodePaths } from './paths.mjs';
+import { inferApiFormat } from './presets.mjs';
 
 export class ConfigStoreError extends Error {
   constructor(message) {
@@ -26,6 +28,66 @@ export function maskSecret(secret) {
   return `${secret.slice(0, 4)}...${secret.slice(-4)}`;
 }
 
+export function isCatalogDedupTombstone(modelObj) {
+  if (!modelObj || typeof modelObj !== 'object' || Array.isArray(modelObj)) return false;
+  if (modelObj.disabled !== true) return false;
+  const keys = Object.keys(modelObj);
+  return keys.length === 1 && keys[0] === 'disabled';
+}
+
+export function syncCatalogDedupTombstones(rawProvider, isV2 = true, extraCatalogKeys = null) {
+  if (!rawProvider || typeof rawProvider !== 'object') {
+    return { changed: false, added: 0, removed: 0 };
+  }
+  rawProvider.models =
+    rawProvider.models && typeof rawProvider.models === 'object' ? rawProvider.models : {};
+  const configuredAliases = new Set();
+  const hideIds = new Set();
+
+  for (const [alias, rawModel] of Object.entries(rawProvider.models)) {
+    if (!rawModel || typeof rawModel !== 'object' || isCatalogDedupTombstone(rawModel)) continue;
+    configuredAliases.add(alias);
+    const modelID = rawModel.modelID ?? rawModel.id ?? alias;
+    if (modelID && modelID !== alias) {
+      hideIds.add(modelID);
+    }
+  }
+
+  if (extraCatalogKeys) {
+    for (const cid of extraCatalogKeys) {
+      if (cid && typeof cid === 'string' && !configuredAliases.has(cid)) {
+        hideIds.add(cid);
+      }
+    }
+  }
+
+  let added = 0;
+
+  if (isV2) {
+    for (const id of hideIds) {
+      if (configuredAliases.has(id)) continue;
+      if (!isCatalogDedupTombstone(rawProvider.models[id])) {
+        rawProvider.models[id] = { disabled: true };
+        added++;
+      }
+    }
+  } else {
+    const nextBlacklist = new Set(Array.isArray(rawProvider.blacklist) ? rawProvider.blacklist : []);
+    const prevSize = nextBlacklist.size;
+    for (const id of hideIds) {
+      if (!configuredAliases.has(id)) {
+        nextBlacklist.add(id);
+      }
+    }
+    if (nextBlacklist.size !== prevSize) {
+      rawProvider.blacklist = Array.from(nextBlacklist);
+      added += nextBlacklist.size - prevSize;
+    }
+  }
+
+  return { changed: added > 0, added, removed: 0 };
+}
+
 async function readFileIfExists(filePath) {
   try {
     return await fs.readFile(filePath, 'utf8');
@@ -37,10 +99,29 @@ async function readFileIfExists(filePath) {
 
 async function writeJsonPretty(filePath, data) {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
   const serialized = `${JSON.stringify(data, null, 2)}\n`;
   await fs.writeFile(tempPath, serialized, 'utf8');
-  await fs.rename(tempPath, filePath);
+  try {
+    const retryCodes = new Set(['EPERM', 'EBUSY', 'EACCES']);
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        await fs.rename(tempPath, filePath);
+        return;
+      } catch (err) {
+        if (!retryCodes.has(err?.code) || attempt === 5) {
+          if (retryCodes.has(err?.code)) {
+            await fs.writeFile(filePath, serialized, 'utf8');
+            return;
+          }
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 40 * (attempt + 1)));
+      }
+    }
+  } finally {
+    await fs.rm(tempPath, { force: true }).catch(() => {});
+  }
 }
 
 function normalizeProviderRecord(id, raw, sourceFile, authStore, providerMeta = {}) {
@@ -48,9 +129,11 @@ function normalizeProviderRecord(id, raw, sourceFile, authStore, providerMeta = 
   const packageName =
     raw.package ?? (raw.npm ? `aisdk:${raw.npm}` : '@opencode/ai/providers/openai-compatible');
   const rawModels = raw.models ?? {};
+  const blacklistSet = new Set(Array.isArray(raw.blacklist) ? raw.blacklist : []);
   const models = {};
 
   for (const [alias, m] of Object.entries(rawModels)) {
+    if (isCatalogDedupTombstone(m)) continue;
     const modelObj = m ?? {};
     const modelID = modelObj.modelID ?? alias;
     const cached = providerMeta[modelID] ?? providerMeta[alias] ?? null;
@@ -117,6 +200,7 @@ function normalizeProviderRecord(id, raw, sourceFile, authStore, providerMeta = 
       costInput: cached?.costInput ?? rawCost?.input ?? null,
       costOutput: cached?.costOutput ?? rawCost?.output ?? null,
       natures,
+      disabled: Boolean(modelObj.disabled) || blacklistSet.has(alias),
       raw: modelObj,
     };
   }
@@ -150,6 +234,7 @@ function normalizeProviderRecord(id, raw, sourceFile, authStore, providerMeta = 
     sourceFile,
     schemaStyle: raw.providers || raw.settings || raw.package ? 'v2' : 'v1',
     packageName,
+    apiFormat: inferApiFormat(packageName),
     baseURL: settings.baseURL ?? '',
     authSource,
     maskedKey,
@@ -200,6 +285,7 @@ export function buildV2ModelEntry({
   meta = null,
   desktopLabels = false,
   baseURL = '',
+  disabled = false,
 }) {
   const { baseName, natures, pricingTier, cost, modalities } = resolveModelEnrichment({
     alias,
@@ -262,6 +348,9 @@ export function buildV2ModelEntry({
   if (cost) {
     entry.cost = cost;
   }
+  if (disabled) {
+    entry.disabled = true;
+  }
 
   return entry;
 }
@@ -277,6 +366,7 @@ export function buildV1ModelEntry({
   meta = null,
   desktopLabels = false,
   baseURL = '',
+  disabled = false,
 }) {
   const { baseName, natures, pricingTier, cost, modalities } = resolveModelEnrichment({
     alias,
@@ -382,17 +472,54 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
     await writeJsonPretty(paths.metadataJson, nextMeta);
   }
 
-  function isDesktopLabelsEnabled(metaDoc, override = null) {
-    if (typeof override === 'boolean') return override;
-    return metaDoc?.settings?.desktopLabels !== false;
+  function resolveDesktopLabelStyle(metaDoc, override = null) {
+    if (
+      override === 'pills' ||
+      override === 'clean' ||
+      override === 'icons' ||
+      override === 'brackets' ||
+      override === 'none'
+    ) {
+      return override;
+    }
+    if (typeof override === 'boolean') {
+      return override ? 'brackets' : 'none';
+    }
+    const savedStyle = metaDoc?.settings?.desktopLabelStyle;
+    if (
+      savedStyle === 'pills' ||
+      savedStyle === 'clean' ||
+      savedStyle === 'icons' ||
+      savedStyle === 'brackets' ||
+      savedStyle === 'none'
+    ) {
+      return savedStyle;
+    }
+    return metaDoc?.settings?.desktopLabels === false ? 'none' : 'brackets';
   }
 
-  async function saveDesktopLabelsPreference(enabled) {
+  function isDesktopLabelsEnabled(metaDoc, override = null) {
+    return resolveDesktopLabelStyle(metaDoc, override) !== 'none';
+  }
+
+  async function saveDesktopLabelsPreference(styleOrEnabled) {
+    const style =
+      styleOrEnabled === 'pills' ||
+      styleOrEnabled === 'clean' ||
+      styleOrEnabled === 'icons' ||
+      styleOrEnabled === 'brackets' ||
+      styleOrEnabled === 'none'
+        ? styleOrEnabled
+        : normalizeDesktopLabelStyle(Boolean(styleOrEnabled));
     const { metaDoc } = await readDocuments();
     const nextMeta = structuredClone(metaDoc ?? { providers: {} });
-    nextMeta.settings = { ...(nextMeta.settings ?? {}), desktopLabels: Boolean(enabled) };
+    nextMeta.settings = {
+      ...(nextMeta.settings ?? {}),
+      desktopLabels: style !== 'none',
+      desktopLabelStyle: style,
+    };
     await writeJsonPretty(paths.metadataJson, nextMeta);
-    return nextMeta.settings.desktopLabels;
+    return style;
   }
 
   async function setAutoSyncPreference(enabled) {
@@ -434,6 +561,99 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
       rule: nextMeta.settings.providerRules[providerId] ?? null,
     };
   }
+
+function resolveModelDisabledByRule(rule, pricingTier) {
+  if (!rule || typeof rule !== 'object') return null;
+  if (pricingTier === 'free' && (rule.free === 'show' || rule.free === 'hide')) {
+    return rule.free === 'hide';
+  }
+  if (pricingTier === 'paid' && (rule.paid === 'show' || rule.paid === 'hide')) {
+    return rule.paid === 'hide';
+  }
+  if (rule.default === 'show' || rule.default === 'hide') {
+    return rule.default === 'hide';
+  }
+  if (rule.free === 'show' && rule.paid === 'hide') return true;
+  if (rule.paid === 'show' && rule.free === 'hide') return true;
+  return null;
+}
+
+function buildRulePatchFromScope(scope, enabled) {
+  if (scope === 'free-only') return { free: 'show', paid: 'hide', default: 'hide' };
+  if (scope === 'paid-only') return { free: 'hide', paid: 'show', default: 'hide' };
+  const action = enabled ? 'show' : 'hide';
+  if (scope === 'free') return { free: action };
+  if (scope === 'paid') return { paid: action };
+  return { default: action, free: action, paid: action };
+}
+
+function convertV1ProviderToV2(rawV1) {
+  const npmName = rawV1?.npm ?? '';
+  const apiFormat = inferApiFormat(npmName, '');
+  const packageName =
+    rawV1?.package ??
+    (apiFormat === 'anthropic'
+      ? '@opencode/ai/providers/anthropic'
+      : '@opencode/ai/providers/openai-compatible');
+  const settings = { ...(rawV1?.options ?? rawV1?.settings ?? {}) };
+  const blacklistSet = new Set(Array.isArray(rawV1?.blacklist) ? rawV1.blacklist : []);
+  const models = {};
+
+  for (const [alias, m] of Object.entries(rawV1?.models ?? {})) {
+    if (!m || typeof m !== 'object') continue;
+    if (isCatalogDedupTombstone(m)) {
+      models[alias] = { disabled: true };
+      continue;
+    }
+    const entry = {
+      name: m.name ?? alias,
+    };
+    if (m.modelID && m.modelID !== alias) {
+      entry.modelID = m.modelID;
+    }
+    if (m.limit && typeof m.limit === 'object') {
+      entry.limit = structuredClone(m.limit);
+    }
+    const inputMods = Array.isArray(m.modalities?.input)
+      ? m.modalities.input
+      : Array.isArray(m.capabilities?.input)
+        ? m.capabilities.input
+        : null;
+    const outputMods = Array.isArray(m.modalities?.output)
+      ? m.modalities.output
+      : Array.isArray(m.capabilities?.output)
+        ? m.capabilities.output
+        : null;
+    const caps = {
+      ...(m.capabilities && typeof m.capabilities === 'object' ? m.capabilities : {}),
+      tools: m.capabilities?.tools ?? m.tool_call ?? true,
+    };
+    if (inputMods) caps.input = inputMods;
+    if (outputMods) caps.output = outputMods;
+    entry.capabilities = caps;
+    if (m.cost !== undefined) entry.cost = structuredClone(m.cost);
+    if (m.reasoning !== undefined) entry.reasoning = m.reasoning;
+    if (m.compatibility !== undefined) entry.compatibility = structuredClone(m.compatibility);
+    if (m.body !== undefined) entry.body = structuredClone(m.body);
+    if (m.type !== undefined) entry.type = m.type;
+    if (m.disabled === true || blacklistSet.has(alias)) {
+      entry.disabled = true;
+    }
+    models[alias] = entry;
+  }
+
+  const v2Provider = {
+    name: rawV1?.name ?? 'Provider',
+    package: packageName,
+    settings,
+    models,
+  };
+  if (Array.isArray(rawV1?.env) && rawV1.env.length > 0) {
+    v2Provider.env = rawV1.env;
+  }
+  syncCatalogDedupTombstones(v2Provider, true);
+  return v2Provider;
+}
 
   async function recordAutoSyncTimestamp(timestamp = new Date().toISOString()) {
     const { metaDoc } = await readDocuments();
@@ -536,6 +756,7 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
       authProviders: Object.keys(mergedAuth),
       settings: {
         desktopLabels: isDesktopLabelsEnabled(metaDoc),
+        desktopLabelStyle: resolveDesktopLabelStyle(metaDoc),
         autoSyncProviders: metaDoc?.settings?.autoSyncProviders !== false,
         lastAutoSyncAt: metaDoc?.settings?.lastAutoSyncAt ?? null,
         providerRules: metaDoc?.settings?.providerRules ?? {},
@@ -662,7 +883,7 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
 
     const backup = await createBackup(`upsert-${id}`);
     const { jsonDoc, authDoc, metaDoc } = await readDocuments();
-    const useDesktopLabels = isDesktopLabelsEnabled(metaDoc, desktopLabels);
+    const labelStyle = resolveDesktopLabelStyle(metaDoc, desktopLabels);
     const nextJson = ensureBaseJsonDoc(jsonDoc);
     const nextAuth = structuredClone(authDoc);
 
@@ -693,7 +914,7 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
       nextModels[m.alias] = buildV2ModelEntry({
         ...m,
         meta: m.meta ?? cachedMeta,
-        desktopLabels: useDesktopLabels,
+        desktopLabels: labelStyle,
         baseURL: cleanBaseURL,
       });
     }
@@ -707,6 +928,7 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
     if (Array.isArray(existingProvider.env) && existingProvider.env.length > 0) {
       providerEntry.env = existingProvider.env;
     }
+    syncCatalogDedupTombstones(providerEntry, true);
     nextJson.providers[id] = providerEntry;
 
     if (setAsDefaultModelAlias) {
@@ -724,8 +946,8 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
       await authBridge.removeAuth(id);
     }
 
-    if (typeof desktopLabels === 'boolean') {
-      await saveDesktopLabelsPreference(desktopLabels);
+    if (typeof desktopLabels === 'boolean' || typeof desktopLabels === 'string') {
+      await saveDesktopLabelsPreference(labelStyle);
     }
     await saveProviderModelsMetadata(id, models);
 
@@ -739,7 +961,7 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
 
     const backup = await createBackup(`models-${providerId}`);
     const { jsonDoc, jsoncDoc, metaDoc } = await readDocuments();
-    const useDesktopLabels = isDesktopLabelsEnabled(metaDoc, options.desktopLabels);
+    const labelStyle = resolveDesktopLabelStyle(metaDoc, options.desktopLabels);
 
     if (jsonDoc?.providers?.[providerId] || (!jsoncDoc?.provider?.[providerId] && !jsoncDoc?.providers?.[providerId])) {
       const nextJson = ensureBaseJsonDoc(jsonDoc);
@@ -753,10 +975,11 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
         nextJson.providers[providerId].models[modelInput.alias] = buildV2ModelEntry({
           ...modelInput,
           meta: modelInput.meta ?? cachedMeta,
-          desktopLabels: useDesktopLabels,
+          desktopLabels: labelStyle,
           baseURL: pBaseURL,
         });
       }
+      syncCatalogDedupTombstones(nextJson.providers[providerId], true);
       await writeJsonPretty(paths.opencodeJson, nextJson);
       await saveProviderModelsMetadata(providerId, modelInputs);
       return { backup, targetFile: paths.opencodeJson, count: modelInputs.length };
@@ -772,23 +995,31 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
       const entryOpts = {
         ...modelInput,
         meta: modelInput.meta ?? cachedMeta,
-        desktopLabels: useDesktopLabels,
+        desktopLabels: labelStyle,
         baseURL: pBaseURL,
       };
       nextJsonc[mapKey][providerId].models[modelInput.alias] =
         mapKey === 'providers' ? buildV2ModelEntry(entryOpts) : buildV1ModelEntry(entryOpts);
     }
+    syncCatalogDedupTombstones(nextJsonc[mapKey][providerId], mapKey === 'providers');
     await writeJsonPretty(paths.opencodeJsonc, nextJsonc);
     await saveProviderModelsMetadata(providerId, modelInputs);
     return { backup, targetFile: paths.opencodeJsonc, count: modelInputs.length };
   }
 
-  async function syncDesktopLabels({ providerId = null, enabled = null } = {}) {
+  async function syncDesktopLabels({
+    providerId = null,
+    enabled = null,
+    labelStyle = null,
+    catalogModelsByProvider = null,
+  } = {}) {
     const { jsonDoc, jsoncDoc, metaDoc } = await readDocuments();
-    const targetEnabled = isDesktopLabelsEnabled(metaDoc, enabled);
+    const override = labelStyle ?? enabled;
+    const targetStyle = resolveDesktopLabelStyle(metaDoc, override);
+    const targetEnabled = targetStyle !== 'none';
 
-    if (typeof enabled === 'boolean') {
-      await saveDesktopLabelsPreference(targetEnabled);
+    if (labelStyle !== null || typeof enabled === 'boolean') {
+      await saveDesktopLabelsPreference(targetStyle);
     }
 
     const backup = await createBackup(`desktop-labels-${providerId || 'all'}`);
@@ -806,7 +1037,7 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
         updatedProviders++;
 
         for (const [alias, rawModel] of Object.entries(rawProvider.models)) {
-          if (!rawModel || typeof rawModel !== 'object') continue;
+          if (!rawModel || typeof rawModel !== 'object' || isCatalogDedupTombstone(rawModel)) continue;
           const modelID = rawModel.modelID ?? rawModel.id ?? alias;
           const cached = pMeta[modelID] ?? pMeta[alias] ?? null;
           const baseName = stripDesktopLabels(rawModel.name ?? alias);
@@ -849,7 +1080,7 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
               : extractCostValues(null, pricingTier);
           const modalities = extractModalitiesFromNatures(natures);
 
-          rawModel.name = formatDesktopModelName(baseName, { pricingTier, natures }, targetEnabled);
+          rawModel.name = formatDesktopModelName(baseName, { pricingTier, natures }, targetStyle);
 
           if (isV2) {
             if (rawModel.capabilities || modalities.input.length > 1 || modalities.output.length > 1) {
@@ -883,6 +1114,14 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
           updatedModels++;
           fileTouched = true;
         }
+        const extraCatalogKeys =
+          catalogModelsByProvider && Array.isArray(catalogModelsByProvider[pid])
+            ? catalogModelsByProvider[pid]
+            : null;
+        const dedupRes = syncCatalogDedupTombstones(rawProvider, isV2, extraCatalogKeys);
+        if (dedupRes.changed) {
+          fileTouched = true;
+        }
       }
       return fileTouched;
     };
@@ -911,6 +1150,7 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
     return {
       backup,
       enabled: targetEnabled,
+      labelStyle: targetStyle,
       updatedModels,
       updatedProviders,
       updatedFiles,
@@ -933,7 +1173,7 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
     } = {}
   ) {
     const { jsonDoc, jsoncDoc, metaDoc } = await readDocuments();
-    const useDesktopLabels = isDesktopLabelsEnabled(metaDoc, desktopLabels);
+    const labelStyle = resolveDesktopLabelStyle(metaDoc, desktopLabels);
 
     const inJson = Boolean(jsonDoc?.providers?.[providerId]);
     const jsoncMapKey = jsoncDoc?.providers?.[providerId]
@@ -966,16 +1206,44 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
       }
     }
 
+    const providerRule = metaDoc?.settings?.providerRules?.[providerId] ?? null;
+
     for (const modelInput of toUpsert) {
       const existed = Object.prototype.hasOwnProperty.call(providerObj.models, modelInput.alias);
       const cachedMeta = metaDoc?.providers?.[providerId]?.[modelInput.modelID ?? modelInput.alias] ?? null;
+      const effectiveMeta = modelInput.meta ?? cachedMeta;
+      const resolvedTier =
+        effectiveMeta?.pricingTier && effectiveMeta.pricingTier !== 'unknown'
+          ? effectiveMeta.pricingTier
+          : detectPricingTier(modelInput.modelID ?? modelInput.alias, baseURL);
+      const existingDisabled = existed
+        ? isV2
+          ? Boolean(providerObj.models[modelInput.alias]?.disabled)
+          : Array.isArray(providerObj.blacklist) && providerObj.blacklist.includes(modelInput.alias)
+        : null;
+      const tierChanged =
+        existed && cachedMeta?.pricingTier && cachedMeta.pricingTier !== resolvedTier;
+      const ruledForTier = resolveModelDisabledByRule(providerRule, resolvedTier);
+      const prevDisabled = !existed
+        ? ruledForTier ?? false
+        : tierChanged && ruledForTier !== null
+          ? ruledForTier
+          : existingDisabled;
       const entryOpts = {
         ...modelInput,
-        meta: modelInput.meta ?? cachedMeta,
-        desktopLabels: useDesktopLabels,
+        meta: effectiveMeta,
+        desktopLabels: labelStyle,
         baseURL,
+        disabled: prevDisabled,
       };
       const built = isV2 ? buildV2ModelEntry(entryOpts) : buildV1ModelEntry(entryOpts);
+      if (!isV2 && (!existed || tierChanged)) {
+        const nextBlacklist = new Set(Array.isArray(providerObj.blacklist) ? providerObj.blacklist : []);
+        if (prevDisabled) nextBlacklist.add(modelInput.alias);
+        else nextBlacklist.delete(modelInput.alias);
+        if (nextBlacklist.size > 0) providerObj.blacklist = Array.from(nextBlacklist);
+        else delete providerObj.blacklist;
+      }
       const prevSerialized = existed ? JSON.stringify(providerObj.models[modelInput.alias]) : null;
       const nextSerialized = JSON.stringify(built);
       if (!existed) {
@@ -987,7 +1255,8 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
       }
     }
 
-    const configChanged = added > 0 || updated > 0 || removed > 0;
+    const dedupRes = syncCatalogDedupTombstones(providerObj, isV2);
+    const configChanged = added > 0 || updated > 0 || removed > 0 || dedupRes.changed;
     let backup = null;
     if (configChanged) {
       backup = await createBackup(reason);
@@ -1055,6 +1324,7 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
       if (nextJson.model === `${providerId}/${modelAlias}`) {
         delete nextJson.model;
       }
+      syncCatalogDedupTombstones(nextJson.providers[providerId], true);
       await writeJsonPretty(paths.opencodeJson, nextJson);
       return { backup, targetFile: paths.opencodeJson };
     }
@@ -1066,6 +1336,7 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
       if (nextJsonc.model === `${providerId}/${modelAlias}`) {
         delete nextJsonc.model;
       }
+      syncCatalogDedupTombstones(nextJsonc[mapKey][providerId], mapKey === 'providers');
       await writeJsonPretty(paths.opencodeJsonc, nextJsonc);
       return { backup, targetFile: paths.opencodeJsonc };
     }
@@ -1216,6 +1487,189 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
     return mergedAuth?.[providerId]?.key ?? '';
   }
 
+  async function setModelsVisibility({
+    providerId = null,
+    scope = 'all',
+    enabled = true,
+    aliases = null,
+    persistRule = true,
+  } = {}) {
+    const allowedScopes = new Set(['all', 'free', 'paid', 'free-only', 'paid-only', 'model']);
+    if (!allowedScopes.has(scope)) {
+      throw new ConfigStoreError(`Unsupported visibility scope: ${scope}`);
+    }
+    const aliasSet = Array.isArray(aliases) ? new Set(aliases) : null;
+    const { jsonDoc, jsoncDoc, metaDoc } = await readDocuments();
+    const backup = await createBackup(`visibility-${providerId || 'all'}-${scope}`);
+    const nextMeta = structuredClone(metaDoc ?? { providers: {} });
+    nextMeta.settings = nextMeta.settings ?? {};
+    nextMeta.settings.providerRules = nextMeta.settings.providerRules ?? {};
+
+    let updatedModels = 0;
+    let updatedProviders = 0;
+    const updatedFiles = [];
+
+    const applyToMap = (docMap, isV2) => {
+      let fileTouched = false;
+      for (const [pid, rawProvider] of Object.entries(docMap ?? {})) {
+        if (providerId && pid !== providerId) continue;
+        if (!rawProvider?.models || typeof rawProvider.models !== 'object') continue;
+        const pBaseURL = rawProvider.settings?.baseURL ?? rawProvider.options?.baseURL ?? '';
+        const pMeta = metaDoc?.providers?.[pid] ?? {};
+        const blacklistSet = new Set(Array.isArray(rawProvider.blacklist) ? rawProvider.blacklist : []);
+        let providerChanged = false;
+        updatedProviders++;
+
+        for (const [alias, rawModel] of Object.entries(rawProvider.models)) {
+          if (!rawModel || typeof rawModel !== 'object' || isCatalogDedupTombstone(rawModel)) continue;
+          const modelID = rawModel.modelID ?? rawModel.id ?? alias;
+          const cached = pMeta[modelID] ?? pMeta[alias] ?? null;
+          const rawCost = Array.isArray(rawModel.cost) ? rawModel.cost[0] : rawModel.cost;
+          const rawCostTier =
+            rawCost && typeof rawCost.input === 'number' && typeof rawCost.output === 'number'
+              ? rawCost.input === 0 && rawCost.output === 0
+                ? 'free'
+                : 'paid'
+              : 'unknown';
+          const pricingTier =
+            cached?.pricingTier && cached.pricingTier !== 'unknown'
+              ? cached.pricingTier
+              : rawCostTier !== 'unknown'
+                ? rawCostTier
+                : detectPricingTier(modelID, pBaseURL);
+
+          let matches = true;
+          let targetEnabled = Boolean(enabled);
+          if (scope === 'model') {
+            matches = Boolean(aliasSet?.has(alias));
+          } else if (scope === 'free') {
+            matches = pricingTier === 'free';
+          } else if (scope === 'paid') {
+            matches = pricingTier === 'paid';
+          } else if (scope === 'free-only') {
+            matches = true;
+            targetEnabled = pricingTier === 'free';
+          } else if (scope === 'paid-only') {
+            matches = true;
+            targetEnabled = pricingTier === 'paid';
+          }
+          if (!matches) continue;
+
+          if (isV2) {
+            const wasDisabled = Boolean(rawModel.disabled);
+            if (!targetEnabled) {
+              rawModel.disabled = true;
+              if (!wasDisabled) {
+                updatedModels++;
+                providerChanged = true;
+              }
+            } else if (wasDisabled || Object.prototype.hasOwnProperty.call(rawModel, 'disabled')) {
+              delete rawModel.disabled;
+              updatedModels++;
+              providerChanged = true;
+            }
+          } else {
+            const wasBlacklisted = blacklistSet.has(alias);
+            if (!targetEnabled) {
+              blacklistSet.add(alias);
+              if (!wasBlacklisted) {
+                updatedModels++;
+                providerChanged = true;
+              }
+            } else if (wasBlacklisted) {
+              blacklistSet.delete(alias);
+              updatedModels++;
+              providerChanged = true;
+            }
+          }
+        }
+
+        if (!isV2 && providerChanged) {
+          if (blacklistSet.size > 0) {
+            rawProvider.blacklist = Array.from(blacklistSet);
+          } else {
+            delete rawProvider.blacklist;
+          }
+        }
+
+        if (persistRule && scope !== 'model') {
+          const prevRule = nextMeta.settings.providerRules[pid] ?? {};
+          nextMeta.settings.providerRules[pid] = {
+            ...prevRule,
+            ...buildRulePatchFromScope(scope, Boolean(enabled)),
+            updatedAt: new Date().toISOString(),
+          };
+        }
+
+        if (providerChanged) {
+          fileTouched = true;
+        }
+      }
+      return fileTouched;
+    };
+
+    let nextJson = jsonDoc ? structuredClone(jsonDoc) : null;
+    let jsonTouched = false;
+    if (nextJson) {
+      const mapKey = nextJson.providers ? 'providers' : 'provider';
+      if (nextJson[mapKey] && applyToMap(nextJson[mapKey], mapKey === 'providers')) {
+        jsonTouched = true;
+      }
+    }
+
+    if (jsoncDoc) {
+      const nextJsonc = structuredClone(jsoncDoc);
+      const mapKey = nextJsonc.providers ? 'providers' : 'provider';
+      let jsoncTouched = Boolean(nextJsonc[mapKey] && applyToMap(nextJsonc[mapKey], mapKey === 'providers'));
+
+      // OpenCode v2.6+ ignores V1 `blacklist`; promote any V1 provider with disabled models to V2 `opencode.json`.
+      if (mapKey === 'provider' && nextJsonc.provider) {
+        for (const [pid, rawV1] of Object.entries(nextJsonc.provider)) {
+          if (providerId && pid !== providerId) continue;
+          const hasDisabled =
+            (Array.isArray(rawV1?.blacklist) && rawV1.blacklist.length > 0) ||
+            Object.values(rawV1?.models ?? {}).some((m) => m?.disabled === true);
+          if (!hasDisabled) continue;
+          nextJson = ensureBaseJsonDoc(nextJson);
+          if (!nextJson.providers[pid]) {
+            nextJson.providers[pid] = convertV1ProviderToV2(rawV1);
+            jsonTouched = true;
+          }
+          delete nextJsonc.provider[pid];
+          jsoncTouched = true;
+        }
+      }
+
+      if (jsoncTouched) {
+        await writeJsonPretty(paths.opencodeJsonc, nextJsonc);
+        updatedFiles.push(paths.opencodeJsonc);
+      }
+    }
+
+    if (jsonTouched && nextJson) {
+      await writeJsonPretty(paths.opencodeJson, nextJson);
+      updatedFiles.push(paths.opencodeJson);
+    }
+
+    if (providerId && updatedProviders === 0) {
+      throw new ConfigStoreError(`Provider "${providerId}" was not found.`);
+    }
+
+    if (persistRule && scope !== 'model') {
+      await writeJsonPretty(paths.metadataJson, nextMeta);
+    }
+
+    return {
+      backup,
+      scope,
+      enabled: Boolean(enabled),
+      updatedModels,
+      updatedProviders,
+      updatedFiles,
+      providerRules: nextMeta.settings.providerRules,
+    };
+  }
+
   return {
     paths,
     loadState,
@@ -1234,6 +1688,7 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
     syncDesktopLabels,
     setAutoSyncPreference,
     saveProviderVisibilityRule,
+    setModelsVisibility,
     recordAutoSyncTimestamp,
     reconcileProviderModels,
   };

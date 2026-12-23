@@ -1,11 +1,18 @@
 /**
- * Curated provider presets to minimize manual typing for common OpenAI-compatible
- * and local inference endpoints.
+ * Curated provider presets to minimize manual typing for common OpenAI-compatible,
+ * Anthropic-compatible, and local inference endpoints.
  */
+export function inferApiFormat(packageName = '', explicitFormat = '') {
+  const fmt = String(explicitFormat ?? '').trim().toLowerCase();
+  if (fmt === 'anthropic' || fmt === 'openai') return fmt;
+  return /anthropic/i.test(String(packageName ?? '')) ? 'anthropic' : 'openai';
+}
+
 export const PROVIDER_PRESETS = [
   {
     key: 'custom',
     label: 'Custom OpenAI-Compatible API',
+    apiFormat: 'openai',
     defaultId: '',
     defaultName: '',
     baseURL: '',
@@ -15,8 +22,33 @@ export const PROVIDER_PRESETS = [
     defaultOutput: 16384,
   },
   {
+    key: 'custom-anthropic',
+    label: 'Custom Anthropic-Compatible API',
+    apiFormat: 'anthropic',
+    defaultId: '',
+    defaultName: '',
+    baseURL: '',
+    packageName: '@opencode/ai/providers/anthropic-compatible',
+    requiresKey: true,
+    defaultContext: 200000,
+    defaultOutput: 8192,
+  },
+  {
+    key: 'anthropic',
+    label: 'Anthropic (Claude API)',
+    apiFormat: 'anthropic',
+    defaultId: 'anthropic',
+    defaultName: 'Anthropic',
+    baseURL: 'https://api.anthropic.com/v1',
+    packageName: '@opencode/ai/providers/anthropic',
+    requiresKey: true,
+    defaultContext: 200000,
+    defaultOutput: 8192,
+  },
+  {
     key: 'nvidia',
     label: 'NVIDIA NIM (build.nvidia.com)',
+    apiFormat: 'openai',
     defaultId: 'nvidia',
     defaultName: 'NVIDIA NIM',
     baseURL: 'https://integrate.api.nvidia.com/v1',
@@ -28,6 +60,7 @@ export const PROVIDER_PRESETS = [
   {
     key: 'openrouter',
     label: 'OpenRouter',
+    apiFormat: 'openai',
     defaultId: 'openrouter',
     defaultName: 'OpenRouter',
     baseURL: 'https://openrouter.ai/api/v1',
@@ -39,6 +72,7 @@ export const PROVIDER_PRESETS = [
   {
     key: 'groq',
     label: 'Groq',
+    apiFormat: 'openai',
     defaultId: 'groq',
     defaultName: 'Groq',
     baseURL: 'https://api.groq.com/openai/v1',
@@ -50,6 +84,7 @@ export const PROVIDER_PRESETS = [
   {
     key: 'together',
     label: 'Together AI',
+    apiFormat: 'openai',
     defaultId: 'together',
     defaultName: 'Together AI',
     baseURL: 'https://api.together.xyz/v1',
@@ -61,6 +96,7 @@ export const PROVIDER_PRESETS = [
   {
     key: 'deepseek',
     label: 'DeepSeek API',
+    apiFormat: 'openai',
     defaultId: 'deepseek',
     defaultName: 'DeepSeek',
     baseURL: 'https://api.deepseek.com/v1',
@@ -72,6 +108,7 @@ export const PROVIDER_PRESETS = [
   {
     key: 'ollama',
     label: 'Ollama (Local)',
+    apiFormat: 'openai',
     defaultId: 'ollama',
     defaultName: 'Ollama Local',
     baseURL: 'http://localhost:11434/v1',
@@ -83,6 +120,7 @@ export const PROVIDER_PRESETS = [
   {
     key: 'lmstudio',
     label: 'LM Studio (Local)',
+    apiFormat: 'openai',
     defaultId: 'lmstudio',
     defaultName: 'LM Studio',
     baseURL: 'http://localhost:1234/v1',

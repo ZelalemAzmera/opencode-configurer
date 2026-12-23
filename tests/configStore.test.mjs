@@ -3,7 +3,11 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createConfigStore, maskSecret } from '../src/core/configStore.mjs';
+import {
+  createConfigStore,
+  isCatalogDedupTombstone,
+  maskSecret,
+} from '../src/core/configStore.mjs';
 import { resolveOpenCodePaths } from '../src/core/paths.mjs';
 import { buildModelsFromFetched } from '../src/core/presets.mjs';
 
@@ -338,4 +342,186 @@ test('resolveOpenCodePaths honors XDG_CONFIG_HOME and XDG_DATA_HOME on POSIX/Lin
 
   const explicit = resolveOpenCodePaths({ homeDir: '/tmp/custom-home' });
   assert.equal(explicit.opencodeJson, path.join('/tmp/custom-home', '.config', 'opencode', 'opencode.json'));
+});
+
+test('setModelsVisibility sets native disabled/blacklist flags and persists rule across reconcileProviderModels', async (t) => {
+  const { root, configDir, store } = await makeTempEnv();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  await store.upsertProvider({
+    id: 'mix',
+    name: 'Mixed Provider',
+    baseURL: 'https://api.example.com/v1',
+    authMode: 'none',
+    models: [
+      {
+        alias: 'free-1',
+        name: 'Free One',
+        modelID: 'free-1:free',
+        meta: { pricingTier: 'free', priceSummary: 'Free', natures: ['text'] },
+      },
+      {
+        alias: 'paid-1',
+        name: 'Paid One',
+        modelID: 'paid-1',
+        meta: { pricingTier: 'paid', priceSummary: '$5/1M', costInput: 5, costOutput: 15, natures: ['text'] },
+      },
+    ],
+  });
+
+  // Enable Free Only: free enabled, paid gets disabled: true, rule saved
+  const visRes = await store.setModelsVisibility({
+    providerId: 'mix',
+    scope: 'free-only',
+    persistRule: true,
+  });
+  assert.equal(visRes.updatedModels, 1);
+
+  let state = await store.loadState();
+  assert.equal(state.providers.mix.models['free-1'].disabled, false);
+  assert.equal(state.providers.mix.models['paid-1'].disabled, true);
+  assert.equal(state.settings.providerRules.mix.free, 'show');
+  assert.equal(state.settings.providerRules.mix.paid, 'hide');
+
+  // Reconcile adds a new paid model -> automatically marked disabled per rule!
+  await store.reconcileProviderModels('mix', {
+    upsertModels: [
+      {
+        alias: 'free-1',
+        name: 'Free One',
+        modelID: 'free-1:free',
+        meta: { pricingTier: 'free', priceSummary: 'Free', natures: ['text'] },
+      },
+      {
+        alias: 'paid-1',
+        name: 'Paid One',
+        modelID: 'paid-1',
+        meta: { pricingTier: 'paid', priceSummary: '$5/1M', costInput: 5, costOutput: 15, natures: ['text'] },
+      },
+      {
+        alias: 'paid-2',
+        name: 'Paid Two',
+        modelID: 'paid-2',
+        meta: { pricingTier: 'paid', priceSummary: '$10/1M', costInput: 10, costOutput: 30, natures: ['text'] },
+      },
+    ],
+  });
+
+  state = await store.loadState();
+  assert.equal(state.providers.mix.models['paid-2'].disabled, true);
+  assert.equal(state.providers.mix.models['free-1'].disabled, false);
+
+  // Toggle single model back on
+  await store.setModelsVisibility({
+    providerId: 'mix',
+    scope: 'model',
+    aliases: ['paid-2'],
+    enabled: true,
+    persistRule: false,
+  });
+  state = await store.loadState();
+  assert.equal(state.providers.mix.models['paid-2'].disabled, false);
+  assert.equal(state.providers.mix.models['paid-1'].disabled, true);
+});
+
+test('catalog deduplication hides built-in catalog duplicates without inflating Configurer state or breaking visibility toggles', async (t) => {
+  const { root, configDir, store } = await makeTempEnv();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  await store.upsertProvider({
+    id: 'nvidia',
+    name: 'NVIDIA NIM',
+    baseURL: 'https://integrate.api.nvidia.com/v1',
+    authMode: 'none',
+    models: [
+      {
+        alias: 'nemotron-3.5-bolt-e4b',
+        name: 'Nemotron 3.5 Bolt E4B',
+        modelID: 'nvidia/nemotron-3.5-bolt-e4b',
+        meta: { pricingTier: 'free', priceSummary: 'Free', natures: ['text', 'thinking'] },
+      },
+    ],
+  });
+
+  // Duplicate modelID key should automatically have a tombstone in opencode.json
+  let rawJson = JSON.parse(await fs.readFile(path.join(configDir, 'opencode.json'), 'utf8'));
+  assert.deepEqual(rawJson.providers.nvidia.models['nvidia/nemotron-3.5-bolt-e4b'], { disabled: true });
+  assert.equal(isCatalogDedupTombstone(rawJson.providers.nvidia.models['nvidia/nemotron-3.5-bolt-e4b']), true);
+
+  // Sync extra catalog models (like models.dev built-ins not returned by /models)
+  await store.syncDesktopLabels({
+    labelStyle: 'pills',
+    catalogModelsByProvider: {
+      nvidia: ['nvidia/nemotron-3.5-bolt-e4b', 'nvidia/nemotron-3-nano-omni'],
+    },
+  });
+
+  rawJson = JSON.parse(await fs.readFile(path.join(configDir, 'opencode.json'), 'utf8'));
+  assert.deepEqual(rawJson.providers.nvidia.models['nvidia/nemotron-3-nano-omni'], { disabled: true });
+
+  // Configurer state must exclude tombstones and show exact 1/1 configured model
+  let state = await store.loadState();
+  assert.deepEqual(Object.keys(state.providers.nvidia.models), ['nemotron-3.5-bolt-e4b']);
+
+  // Enabling all models in Configurer must NOT un-disable catalog tombstones
+  await store.setModelsVisibility({
+    providerId: 'nvidia',
+    scope: 'all',
+    enabled: true,
+    persistRule: true,
+  });
+
+  rawJson = JSON.parse(await fs.readFile(path.join(configDir, 'opencode.json'), 'utf8'));
+  assert.deepEqual(rawJson.providers.nvidia.models['nvidia/nemotron-3.5-bolt-e4b'], { disabled: true });
+  assert.deepEqual(rawJson.providers.nvidia.models['nvidia/nemotron-3-nano-omni'], { disabled: true });
+  assert.equal(rawJson.providers.nvidia.models['nemotron-3.5-bolt-e4b'].disabled, undefined);
+});
+
+test('setModelsVisibility free-only hides unknown models and promotes legacy V1 opencode.jsonc providers to V2', async (t) => {
+  const { root, configDir, store } = await makeTempEnv();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  await fs.mkdir(configDir, { recursive: true });
+  await fs.writeFile(
+    path.join(configDir, 'opencode.jsonc'),
+    JSON.stringify(
+      {
+        provider: {
+          experiential: {
+            name: 'Experiential Labs',
+            npm: '@ai-sdk/openai-compatible',
+            options: { baseURL: 'https://api.experientiallabs.ai/v1' },
+            models: {
+              'free-model': { name: 'Free Model', cost: { input: 0, output: 0 } },
+              'paid-model': { name: 'Paid Model', cost: { input: 10, output: 50 } },
+              'mystery-auto': { name: 'Experiential Auto' },
+            },
+          },
+        },
+      },
+      null,
+      2
+    ),
+    'utf8'
+  );
+
+  await store.setModelsVisibility({
+    providerId: 'experiential',
+    scope: 'free-only',
+    enabled: true,
+    persistRule: true,
+  });
+
+  const rawJson = JSON.parse(await fs.readFile(path.join(configDir, 'opencode.json'), 'utf8'));
+  const rawJsonc = JSON.parse(await fs.readFile(path.join(configDir, 'opencode.jsonc'), 'utf8'));
+  assert.equal(rawJsonc.provider.experiential, undefined);
+  assert.equal(rawJson.providers.experiential.models['free-model'].disabled, undefined);
+  assert.equal(rawJson.providers.experiential.models['paid-model'].disabled, true);
+  assert.equal(rawJson.providers.experiential.models['mystery-auto'].disabled, true);
+
+  const st = await store.loadState();
+  assert.equal(st.providers.experiential.schemaStyle, 'v2');
+  assert.equal(st.providers.experiential.models['free-model'].disabled, false);
+  assert.equal(st.providers.experiential.models['paid-model'].disabled, true);
+  assert.equal(st.providers.experiential.models['mystery-auto'].disabled, true);
 });

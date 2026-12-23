@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { createConfigStore } from '../src/core/configStore.mjs';
-import { reloadOpenCodeConfig } from '../src/core/opencodeCli.mjs';
+import { ensureFccServerRunning, syncOpenCodeFccHooks } from '../src/core/fccAutoStart.mjs';
+import { listOpenCodeCatalogModels, reloadOpenCodeConfig } from '../src/core/opencodeCli.mjs';
 import { syncAllProviders } from '../src/core/providerSync.mjs';
 import { createWebServer, listenOnAvailablePort } from '../src/web/server.mjs';
 
@@ -30,11 +31,26 @@ async function main() {
     openInBrowser(url);
   }
 
-  // Keep providers automatically synced with upstream /models while the web app is running
+  // Keep providers, shims, and catalog deduplication automatically synced while web app is running
+  let firstBgSyncDone = false;
   const runBgSync = async () => {
     try {
+      await syncOpenCodeFccHooks().catch(() => null);
+      await ensureFccServerRunning({ waitReadyMs: 1500 }).catch(() => null);
       const res = await syncAllProviders({ store, onlyIfEnabled: true, timeoutMs: 7000 });
-      if (res.addedCount > 0 || res.removedCount > 0) {
+      const providersChanged = res.addedCount > 0 || res.removedCount > 0 || res.updatedCount > 0;
+      let dedupChanged = false;
+      if (!firstBgSyncDone || providersChanged) {
+        const catalog = await listOpenCodeCatalogModels({ timeoutMs: 25000 }).catch(() => null);
+        if (catalog?.byProvider) {
+          const dedupRes = await store
+            .syncDesktopLabels({ catalogModelsByProvider: catalog.byProvider })
+            .catch(() => null);
+          dedupChanged = (dedupRes?.updatedFiles?.length ?? 0) > 0;
+        }
+      }
+      firstBgSyncDone = true;
+      if (providersChanged || dedupChanged) {
         await reloadOpenCodeConfig().catch(() => {});
       }
     } catch {

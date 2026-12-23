@@ -163,6 +163,22 @@
             </label>
 
             <div class="field">
+              <span>API Compatibility Protocol</span>
+              <div class="auth-mode-tabs" role="radiogroup" aria-label="API Compatibility Protocol">
+                <label class="radio-pill">
+                  <input type="radio" name="apiFormat" value="openai" checked />
+                  <span class="radio-ui" aria-hidden="true"></span>
+                  <span class="radio-text">OpenAI-Compatible <code>/chat/completions</code></span>
+                </label>
+                <label class="radio-pill">
+                  <input type="radio" name="apiFormat" value="anthropic" />
+                  <span class="radio-ui" aria-hidden="true"></span>
+                  <span class="radio-text">Anthropic-Compatible <code>/v1/messages</code></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="field">
               <span>Authentication Method</span>
               <div class="auth-mode-tabs" role="radiogroup" aria-label="Authentication Method">
                 <label class="radio-pill">
@@ -293,7 +309,7 @@
             <label class="checkbox-row switch-row">
               <input id="p-desktop-labels" type="checkbox" checked />
               <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
-              <span>Include bracket tags in OpenCode Desktop names (e.g. <code>[FREE · thinking · vision]</code>)</span>
+              <span>Include Desktop indicators on added models (uses active Clean Tags or Bracket Text style)</span>
             </label>
 
             <div id="test-result-box" class="result-banner hidden"></div>

@@ -1,6 +1,8 @@
 const state = {
   app: null,
   selectedPresetKey: 'custom',
+  selectedPackageName: '@opencode/ai/providers/openai-compatible',
+  selectedApiFormat: 'openai',
   idEditedManually: false,
   fetchedModels: [],
   fetchedTierFilter: 'all',
@@ -177,15 +179,37 @@ function formatProviderRuleLabel(rule) {
 
 function renderSummaryBar(data) {
   const providers = Object.values(data.providers);
-  const modelCount = providers.reduce((s, p) => s + Object.keys(p.models).length, 0);
+  const allModels = providers.flatMap((p) => Object.values(p.models));
+  const modelCount = allModels.length;
+  const globalActiveCount = allModels.filter((m) => !m.disabled).length;
+  const isGlobalAllOn = modelCount > 0 && globalActiveCount === modelCount;
+  const isGlobalAllOff = modelCount > 0 && globalActiveCount === 0;
+  const isGlobalFreeOnly =
+    modelCount > 0 &&
+    !isGlobalAllOn &&
+    !isGlobalAllOff &&
+    allModels.every((m) => (m.pricingTier === 'free' ? !m.disabled : Boolean(m.disabled)));
+  const isGlobalPaidOnly =
+    modelCount > 0 &&
+    !isGlobalAllOn &&
+    !isGlobalAllOff &&
+    !isGlobalFreeOnly &&
+    allModels.every((m) => (m.pricingTier === 'paid' ? !m.disabled : Boolean(m.disabled)));
   const anyExpanded = providers.some((p) => !state.collapsedProviders[p.id]);
   const desktopLabelsOn = data.settings?.desktopLabels !== false;
+  const labelStyle = data.settings?.desktopLabelStyle || (desktopLabelsOn ? 'brackets' : 'none');
   const autoSyncOn = data.settings?.autoSyncProviders !== false;
+  const lastSyncAt = data.settings?.lastAutoSyncAt
+    ? new Date(data.settings.lastAutoSyncAt).toLocaleString()
+    : 'pending';
   const dp = data.desktopPatch;
-  const patchControls = !dp?.installed
-    ? ''
-    : dp.patched
-      ? `
+  const patchControls =
+    dp?.engine === 'rune'
+      ? `<span class="badge badge-green" title="Native Rune OpenCode Desktop (${escapeHtml(dp.desktopVersion || 'latest')}) reads [FREE · thinking] Bracket Text & disabled visibility natively from opencode.json across all updates">Rune Desktop${dp.desktopVersion ? ` v${escapeHtml(dp.desktopVersion)}` : ''} · Update-Immune</span>`
+      : !dp?.installed
+        ? ''
+        : dp.patched
+          ? `
           <span class="badge badge-green" title="Native Free/Paid & nature pills + Free/Paid bulk toggles + auto-sync rule enforcement installed in OpenCode Desktop">Desktop Pills: Active</span>
           ${
             dp.hasBackup
@@ -193,20 +217,20 @@ function renderSummaryBar(data) {
               : ''
           }
         `
-      : dp.canPatch
-        ? `<button id="btn-apply-desktop-patch" class="btn btn-sm btn-primary" type="button" title="Patch OpenCode Desktop to show native pill tags (Free, Paid, Thinking, Vision, ...), Free/Paid toggles, and automatic model sync + rule enforcement"><span class="btn-label">${dp.legacyPatched ? 'Upgrade Native Desktop Pills' : 'Enable Native Desktop Pills'}</span></button>`
-        : `<span class="badge badge-amber" title="Installed OpenCode Desktop bundle layout could not be matched">Desktop UI Patch: Unsupported</span>`;
+          : dp.canPatch
+            ? `<button id="btn-apply-desktop-patch" class="btn btn-sm btn-primary" type="button" title="Patch OpenCode Desktop to show native pill tags (Free, Paid, Thinking, Vision, ...), Free/Paid toggles, and automatic model sync + rule enforcement"><span class="btn-label">${dp.legacyPatched ? 'Upgrade Native Desktop Pills' : 'Enable Native Desktop Pills'}</span></button>`
+            : `<span class="badge badge-amber" title="Installed OpenCode Desktop bundle layout could not be matched">Desktop UI Patch: Unsupported</span>`;
 
   $('summary-bar').innerHTML = `
     <div class="stat-pill"><strong>${providers.length}</strong> custom provider(s)</div>
-    <div class="stat-pill"><strong>${modelCount}</strong> model(s)</div>
+    <div class="stat-pill"><strong>${globalActiveCount}/${modelCount}</strong> active</div>
     <div class="stat-pill">Default: <strong>${escapeHtml(data.defaultModel || 'none')}</strong></div>
     <div class="stat-pill">Backups: <strong>${data.backupsCount}</strong></div>
     ${patchControls}
     ${
       providers.length > 0
         ? `
-          <label class="checkbox-row switch-row stat-switch-pill" title="Automatically add new models and remove deleted models from all providers whenever OpenCode launches or updates">
+          <label class="checkbox-row switch-row stat-switch-pill" title="Automatically syncs providers every 10 min & on startup (${escapeHtml(lastSyncAt)})">
             <input id="chk-auto-sync" type="checkbox" ${autoSyncOn ? 'checked' : ''} />
             <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
             <span>Auto-Sync</span>
@@ -214,14 +238,21 @@ function renderSummaryBar(data) {
           <button id="btn-sync-providers-now" class="btn btn-sm" type="button" title="Check all providers /models right now, add newly offered models, and remove deleted models">
             <span class="btn-label">Sync Now</span>
           </button>
-          <label class="checkbox-row switch-row stat-switch-pill" title="Optional fallback: append [FREE · thinking · vision] text inside model names">
-            <input id="chk-desktop-labels" type="checkbox" ${desktopLabelsOn ? 'checked' : ''} />
-            <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
-            <span>Bracket Text</span>
-          </label>
+          <div class="tier-tabs vis-pills" title="Choose how Free/Paid and model capabilities display in OpenCode Desktop & selector">
+            <button type="button" class="tier-tab ${labelStyle === 'pills' ? 'active' : ''}" data-label-style="pills" title="Multi-color pastel pill badges via OpenCode UI Badges color font">Color Pills</button>
+            <button type="button" class="tier-tab ${labelStyle === 'clean' ? 'active' : ''}" data-label-style="clean" title="Clean inline tags (· Free · Thinking · Vision)">Clean Tags</button>
+            <button type="button" class="tier-tab ${labelStyle === 'brackets' ? 'active' : ''}" data-label-style="brackets" title="Bracket tags ([FREE · thinking · vision])">Bracket Text</button>
+            <button type="button" class="tier-tab ${labelStyle === 'none' ? 'active' : ''}" data-label-style="none" title="Clean model names only">Labels Off</button>
+          </div>
           <button id="btn-sync-desktop-labels" class="btn btn-sm" type="button" title="Sync capabilities, cost metadata, and Desktop labels on all providers">
-            <span class="btn-label">Sync Desktop Labels</span>
+            <span class="btn-label">Sync Labels</span>
           </button>
+          <div class="tier-tabs vis-pills" id="global-vis-pills" title="Enable/Disable Free or Paid models across ALL configured providers">
+            <button type="button" class="tier-tab ${isGlobalAllOn ? 'active' : ''}" data-global-vis="all" data-enabled="true" title="Enable all models across every provider"><span class="btn-label">All On</span></button>
+            <button type="button" class="tier-tab ${isGlobalFreeOnly ? 'active' : ''}" data-global-vis="free-only" data-enabled="true" title="Show only confirmed Free models across every provider (hides Paid & Unknown)"><span class="btn-label">Free Only</span></button>
+            <button type="button" class="tier-tab ${isGlobalPaidOnly ? 'active' : ''}" data-global-vis="paid-only" data-enabled="true" title="Show only confirmed Paid models across every provider"><span class="btn-label">Paid Only</span></button>
+            <button type="button" class="tier-tab ${isGlobalAllOff ? 'active' : ''}" data-global-vis="all" data-enabled="false" title="Hide all custom models across every provider"><span class="btn-label">All Off</span></button>
+          </div>
           <button id="btn-toggle-all-providers" class="btn btn-sm" type="button">${
             anyExpanded ? 'Collapse All Models' : 'Expand All Models'
           }</button>
@@ -243,7 +274,7 @@ function renderProviderModelsRows(p, defaultModel, filterText = '', tierFilter =
     if (tierFilter === 'paid' && m.pricingTier !== 'paid') return false;
     if (!term) return true;
     const hay = `${m.name} ${m.alias} ${m.modelID} ${m.pricingTier || ''} ${(m.natures || []).join(' ')}`.toLowerCase();
-    return hay.includes(term);
+    return term.split(/\s+/).every((part) => hay.includes(part));
   });
 
   if (filtered.length === 0) {
@@ -263,11 +294,12 @@ function renderProviderModelsRows(p, defaultModel, filterText = '', tierFilter =
       const target = m.modelID !== m.alias ? ` → ${m.modelID}` : '';
 
       return `
-        <div class="model-row">
+        <div class="model-row${m.disabled ? ' model-row--disabled' : ''}">
           <div class="model-info">
             <div class="model-name-line">
               <strong>${escapeHtml(m.displayName || m.name)}</strong>
               ${isDefault ? `<span class="badge badge-green">${SVG_ICONS.star}Default</span>` : ''}
+              ${m.disabled ? `<span class="badge badge-amber">Hidden</span>` : ''}
               ${tierBadge}
               ${natureBadges}
               ${caps.map((c) => `<span class="badge">${escapeHtml(c)}</span>`).join('')}
@@ -275,6 +307,14 @@ function renderProviderModelsRows(p, defaultModel, filterText = '', tierFilter =
             <div class="model-id-line">${escapeHtml(fullRef + target)}</div>
           </div>
           <div class="btn-group">
+            <button
+              class="btn btn-sm"
+              data-act="toggle-model-visibility"
+              data-pid="${escapeHtml(p.id)}"
+              data-alias="${escapeHtml(m.alias)}"
+              data-enabled="${m.disabled ? 'true' : 'false'}"
+              title="${m.disabled ? 'Enable model in OpenCode' : 'Hide/disable model in OpenCode'}"
+            >${m.disabled ? 'Enable' : 'Disable'}</button>
             ${
               isDefault
                 ? ''
@@ -307,13 +347,33 @@ function renderProvidersView(data) {
             : `<span class="badge badge-green">${escapeHtml(p.authSource)} · ${escapeHtml(p.maskedKey)}</span>`;
 
         const models = Object.values(p.models);
+        const activeCount = models.filter((m) => !m.disabled).length;
         const freeCount = models.filter((m) => m.pricingTier === 'free').length;
         const paidCount = models.filter((m) => m.pricingTier === 'paid').length;
         const isCollapsed = Boolean(state.collapsedProviders[p.id]);
         const filterVal = state.providerFilters[p.id] ?? '';
         const tierFilter = state.providerTierFilters[p.id] ?? 'all';
         const defaultEntry = models.find((m) => data.defaultModel === `${p.id}/${m.alias}`);
-        const ruleLabel = formatProviderRuleLabel(data.settings?.providerRules?.[p.id]);
+        const pRule = data.settings?.providerRules?.[p.id];
+        const ruleLabel = formatProviderRuleLabel(pRule);
+        const isAllOnActive = activeCount === models.length && models.length > 0;
+        const matchesFreeOnlyModels =
+          models.length > 0 &&
+          models.every((m) => (m.pricingTier === 'free' ? !m.disabled : Boolean(m.disabled)));
+        const matchesPaidOnlyModels =
+          models.length > 0 &&
+          models.every((m) => (m.pricingTier === 'paid' ? !m.disabled : Boolean(m.disabled)));
+        const isFreeOnlyActive =
+          !isAllOnActive &&
+          matchesFreeOnlyModels &&
+          (freeCount > 0 || (pRule?.free === 'show' && pRule?.paid === 'hide'));
+        const isPaidOnlyActive =
+          !isAllOnActive &&
+          !isFreeOnlyActive &&
+          matchesPaidOnlyModels &&
+          (paidCount > 0 || (pRule?.paid === 'show' && pRule?.free === 'hide'));
+        const isAllOffActive =
+          activeCount === 0 && models.length > 0 && !isFreeOnlyActive && !isPaidOnlyActive;
         const modelsHtml = renderProviderModelsRows(p, data.defaultModel, filterVal, tierFilter);
 
         return `
@@ -323,6 +383,7 @@ function renderProvidersView(data) {
                 <div class="provider-title-row">
                   <span class="provider-name">${escapeHtml(p.name)}</span>
                   <span class="badge badge-blue">${escapeHtml(p.id)}</span>
+                  ${p.apiFormat === 'anthropic' ? `<span class="badge badge-purple">anthropic</span>` : ''}
                   <span class="badge">${escapeHtml(p.sourceFile)}</span>
                   ${authBadge}
                   ${ruleLabel ? `<span class="badge badge-purple" title="Enforced automatically on newly synced models in OpenCode Desktop">${escapeHtml(ruleLabel)}</span>` : ''}
@@ -352,11 +413,17 @@ function renderProvidersView(data) {
                 ? `
                   <div class="provider-models-bar">
                     <div class="btn-group" style="align-items: center; flex: 1">
-                      <span class="badge">${models.length} model(s)</span>
+                      <span class="badge">${activeCount}/${models.length} active</span>
                       <div class="tier-tabs">
                         <button type="button" class="tier-tab ${tierFilter === 'all' ? 'active' : ''}" data-act="set-provider-tier" data-pid="${escapeHtml(p.id)}" data-tier="all">All (${models.length})</button>
                         <button type="button" class="tier-tab ${tierFilter === 'free' ? 'active' : ''}" data-act="set-provider-tier" data-pid="${escapeHtml(p.id)}" data-tier="free">Free (${freeCount})</button>
                         <button type="button" class="tier-tab ${tierFilter === 'paid' ? 'active' : ''}" data-act="set-provider-tier" data-pid="${escapeHtml(p.id)}" data-tier="paid">Paid (${paidCount})</button>
+                      </div>
+                      <div class="tier-tabs vis-pills" title="Enable/Disable models natively in OpenCode config (survives updates & auto-sync)">
+                        <button type="button" class="tier-tab ${isAllOnActive ? 'active' : ''}" data-act="set-visibility" data-pid="${escapeHtml(p.id)}" data-scope="all" data-enabled="true">All On</button>
+                        <button type="button" class="tier-tab ${isFreeOnlyActive ? 'active' : ''}" data-act="set-visibility" data-pid="${escapeHtml(p.id)}" data-scope="free-only" data-enabled="true">Free Only</button>
+                        <button type="button" class="tier-tab ${isPaidOnlyActive ? 'active' : ''}" data-act="set-visibility" data-pid="${escapeHtml(p.id)}" data-scope="paid-only" data-enabled="true">Paid Only</button>
+                        <button type="button" class="tier-tab ${isAllOffActive ? 'active' : ''}" data-act="set-visibility" data-pid="${escapeHtml(p.id)}" data-scope="all" data-enabled="false">All Off</button>
                       </div>
                       <input
                         type="text"
@@ -405,11 +472,21 @@ function applyPreset(presetKey) {
   const preset = state.app?.presets?.find((p) => p.key === presetKey);
   if (!preset) return;
   state.selectedPresetKey = presetKey;
+  state.selectedPackageName = preset.packageName || '@opencode/ai/providers/openai-compatible';
+  state.selectedApiFormat = preset.apiFormat || 'openai';
   state.idEditedManually = false;
 
   $('p-name').value = preset.defaultName;
   $('p-id').value = preset.defaultId;
   $('p-baseurl').value = preset.baseURL;
+  $('p-baseurl').placeholder =
+    state.selectedApiFormat === 'anthropic'
+      ? 'https://api.anthropic.com/v1'
+      : 'https://api.example.com/v1';
+
+  document.querySelectorAll('input[name="apiFormat"]').forEach((r) => {
+    r.checked = r.value === state.selectedApiFormat;
+  });
 
   const targetAuth = preset.requiresKey ? 'authJson' : 'none';
   document.querySelectorAll('input[name="authMode"]').forEach((r) => {
@@ -741,6 +818,22 @@ function setupEvents() {
     r.addEventListener('change', syncAuthModeVisibility);
   });
 
+  document.querySelectorAll('input[name="apiFormat"]').forEach((r) => {
+    r.addEventListener('change', () => {
+      if (!r.checked) return;
+      state.selectedApiFormat = r.value;
+      if (r.value === 'anthropic') {
+        if (!/anthropic/i.test(state.selectedPackageName)) {
+          state.selectedPackageName = '@opencode/ai/providers/anthropic-compatible';
+        }
+        $('p-baseurl').placeholder = 'https://api.anthropic.com/v1';
+      } else {
+        state.selectedPackageName = '@opencode/ai/providers/openai-compatible';
+        $('p-baseurl').placeholder = 'https://api.example.com/v1';
+      }
+    });
+  });
+
   $('btn-toggle-key').addEventListener('click', () => {
     const inp = $('p-apikey');
     const isHidden = inp.type === 'password';
@@ -804,7 +897,12 @@ function setupEvents() {
     try {
       const res = await api('/api/fetch-models', {
         method: 'POST',
-        body: JSON.stringify({ baseURL, apiKey }),
+        body: JSON.stringify({
+          baseURL,
+          apiKey,
+          apiFormat: state.selectedApiFormat,
+          packageName: state.selectedPackageName,
+        }),
       });
       state.fetchedModels = res.models ?? [];
       if (state.fetchedModels.length === 0) {
@@ -856,7 +954,12 @@ function setupEvents() {
     try {
       const res = await api('/api/fetch-models', {
         method: 'POST',
-        body: JSON.stringify({ baseURL, apiKey }),
+        body: JSON.stringify({
+          baseURL,
+          apiKey,
+          apiFormat: state.selectedApiFormat,
+          packageName: state.selectedPackageName,
+        }),
       });
       state.fetchedModels = res.models ?? [];
       state.fetchedTierFilter = 'all';
@@ -937,7 +1040,13 @@ function setupEvents() {
     try {
       const res = await api('/api/test-connection', {
         method: 'POST',
-        body: JSON.stringify({ baseURL, apiKey, modelId }),
+        body: JSON.stringify({
+          baseURL,
+          apiKey,
+          modelId,
+          apiFormat: state.selectedApiFormat,
+          packageName: state.selectedPackageName,
+        }),
       });
       banner.classList.remove('hidden', 'ok', 'err');
       if (res.ok) {
@@ -975,12 +1084,17 @@ function setupEvents() {
           id: $('p-id').value.trim(),
           name: $('p-name').value.trim(),
           baseURL: $('p-baseurl').value.trim(),
+          packageName: state.selectedPackageName,
           authMode,
           apiKey,
           envVarName,
           models,
           setAsDefaultModelAlias: $('p-set-default').checked ? models[0].alias : null,
-          desktopLabels: $('p-desktop-labels').checked,
+          labelStyle: $('p-desktop-labels').checked
+            ? state.app?.settings?.desktopLabelStyle && state.app.settings.desktopLabelStyle !== 'none'
+              ? state.app.settings.desktopLabelStyle
+              : 'clean'
+            : 'none',
         }),
       });
       toast(`Saved ${res.providerId} & validated with OpenCode.`);
@@ -1096,6 +1210,76 @@ function setupEvents() {
       return;
     }
 
+    const labelStyleBtn = e.target.closest('[data-label-style]');
+    if (labelStyleBtn && state.app) {
+      const labelStyle = labelStyleBtn.dataset.labelStyle;
+      labelStyleBtn.disabled = true;
+      try {
+        const res = await api('/api/desktop-labels', {
+          method: 'POST',
+          body: JSON.stringify({ labelStyle }),
+        });
+        const styleName =
+          labelStyle === 'pills'
+            ? 'Color Pills (OpenCode UI Badges font)'
+            : labelStyle === 'clean'
+              ? 'Clean Tags (· Free · Thinking)'
+              : 'Bracket Text ([FREE · thinking])';
+        const restartHint =
+          res.badgeFont?.desktopRunning && (labelStyle === 'pills' || res.badgeFont?.restoredSans !== undefined)
+            ? ' Restart OpenCode Desktop once for font update.'
+            : '';
+        toast(
+          labelStyle === 'none'
+            ? `Stripped indicators from ${res.updatedModels} model(s).${restartHint}`
+            : `Updated ${res.updatedModels} model(s) to ${styleName}.${restartHint}`
+        );
+        await refreshState();
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        labelStyleBtn.disabled = false;
+      }
+      return;
+    }
+
+    const globalVisBtn = e.target.closest('[data-global-vis]');
+    if (globalVisBtn && state.app) {
+      const scope = globalVisBtn.dataset.globalVis;
+      const enabled = globalVisBtn.dataset.enabled !== 'false';
+      const group = globalVisBtn.closest('.vis-pills');
+      const siblings = group ? Array.from(group.querySelectorAll('button')) : [globalVisBtn];
+      const origLabel = globalVisBtn.querySelector('.btn-label')?.textContent ?? globalVisBtn.textContent;
+      siblings.forEach((b) => {
+        b.disabled = true;
+      });
+      setButtonBusy(globalVisBtn, true, 'Applying...');
+      try {
+        const res = await api('/api/visibility', {
+          method: 'POST',
+          body: JSON.stringify({ scope, enabled, persistRule: true }),
+        });
+        await refreshState();
+        const modeLabel =
+          scope === 'free-only'
+            ? 'Free Only'
+            : scope === 'paid-only'
+              ? 'Paid Only'
+              : enabled
+                ? 'All On'
+                : 'All Off';
+        toast(`${modeLabel} active across ${res.updatedProviders} provider(s) (${res.updatedModels} model(s) updated & reloaded).`);
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        setButtonBusy(globalVisBtn, false, '', origLabel);
+        siblings.forEach((b) => {
+          b.disabled = false;
+        });
+      }
+      return;
+    }
+
     const syncBtn = e.target.closest('#btn-sync-desktop-labels');
     if (syncBtn && state.app) {
       setButtonBusy(syncBtn, true, 'Syncing...');
@@ -1111,7 +1295,7 @@ function setupEvents() {
       } catch (err) {
         toast(err.message, 'err');
       } finally {
-        setButtonBusy(syncBtn, false, '', 'Sync Desktop Labels');
+        setButtonBusy(syncBtn, false, '', 'Sync Labels');
       }
       return;
     }
@@ -1239,6 +1423,57 @@ function setupEvents() {
         toast(`${p.name}: ${err.message}`, 'err');
       } finally {
         setButtonBusy(btn, false, '', origText);
+      }
+      return;
+    }
+
+    if (act === 'set-visibility') {
+      const pid = btn.dataset.pid;
+      const scope = btn.dataset.scope || 'all';
+      const enabled = btn.dataset.enabled !== 'false';
+      const p = state.app.providers[pid];
+      const group = btn.closest('.vis-pills');
+      const siblings = group ? Array.from(group.querySelectorAll('button')) : [btn];
+      const origLabel = btn.textContent;
+      siblings.forEach((b) => {
+        b.disabled = true;
+      });
+      btn.classList.add('is-busy');
+      btn.textContent = 'Applying...';
+      try {
+        const res = await api(`/api/providers/${encodeURIComponent(pid)}/visibility`, {
+          method: 'POST',
+          body: JSON.stringify({ scope, enabled, persistRule: true }),
+        });
+        toast(`${p.name}: Updated ${res.updatedModels} model(s) & synced with OpenCode.`);
+        await refreshState();
+      } catch (err) {
+        toast(`${p.name}: ${err.message}`, 'err');
+      } finally {
+        btn.classList.remove('is-busy');
+        btn.textContent = origLabel;
+        siblings.forEach((b) => {
+          b.disabled = false;
+        });
+      }
+      return;
+    }
+
+    if (act === 'toggle-model-visibility') {
+      const { pid, alias } = btn.dataset;
+      const enabled = btn.dataset.enabled === 'true';
+      btn.disabled = true;
+      try {
+        await api(`/api/providers/${encodeURIComponent(pid)}/visibility`, {
+          method: 'POST',
+          body: JSON.stringify({ scope: 'model', alias, enabled, persistRule: false }),
+        });
+        toast(`${pid}/${alias}: ${enabled ? 'Enabled' : 'Hidden'} in OpenCode.`);
+        await refreshState();
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        btn.disabled = false;
       }
       return;
     }

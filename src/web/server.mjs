@@ -4,13 +4,22 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ConfigStoreError, createConfigStore } from '../core/configStore.mjs';
 import {
+  getBadgeFontStatus,
+  installColorPillFont,
+  restoreColorPillFont,
+} from '../core/badgeFont.mjs';
+import {
   DesktopPatcherError,
   applyDesktopPatch,
   inspectDesktopPatch,
   restoreDesktopPatch,
 } from '../core/desktopPatcher.mjs';
-import { reloadOpenCodeConfig, validateOpenCodeConfig } from '../core/opencodeCli.mjs';
-import { PROVIDER_PRESETS, buildModelsFromFetched } from '../core/presets.mjs';
+import {
+  listOpenCodeCatalogModels,
+  reloadOpenCodeConfig,
+  validateOpenCodeConfig,
+} from '../core/opencodeCli.mjs';
+import { PROVIDER_PRESETS, buildModelsFromFetched, inferApiFormat } from '../core/presets.mjs';
 import { fetchRemoteModels, testProviderConnection } from '../core/providerClient.mjs';
 import { syncAllProviders, syncProvider } from '../core/providerSync.mjs';
 
@@ -96,10 +105,12 @@ export function createWebServer({
   store = createConfigStore(),
   validateConfig = validateOpenCodeConfig,
   reloadConfig = reloadOpenCodeConfig,
+  listCatalogModels = listOpenCodeCatalogModels,
   fetchImpl = globalThis.fetch,
   publicDir = DEFAULT_PUBLIC_DIR,
   autoValidate = true,
   desktopAsarPath = undefined,
+  badgeFontOverrides = {},
 } = {}) {
   async function runOptionalValidation(backup) {
     if (!autoValidate) {
@@ -126,7 +137,7 @@ export function createWebServer({
     const method = req.method ?? 'GET';
 
     if (method === 'GET' && pathname === '/api/state') {
-      const [state, backups, desktopPatch] = await Promise.all([
+      const [state, backups, desktopPatch, badgeFont] = await Promise.all([
         store.loadState(),
         store.listBackups(),
         inspectDesktopPatch(desktopAsarPath).catch(() => ({
@@ -135,10 +146,16 @@ export function createWebServer({
           patched: false,
           hasBackup: false,
         })),
+        getBadgeFontStatus(badgeFontOverrides).catch(() => ({
+          available: false,
+          fontInstalled: false,
+          desktopFontActive: false,
+        })),
       ]);
       sendJson(res, 200, {
         ...state,
         desktopPatch,
+        badgeFont,
         presets: PROVIDER_PRESETS,
         backupsCount: backups.length,
       });
@@ -181,7 +198,7 @@ export function createWebServer({
         probeUnknown: body.probeUnknown !== false,
         maxProbePerProvider: Number.isFinite(body.maxProbePerProvider) ? body.maxProbePerProvider : 15,
       });
-      if ((result.addedCount > 0 || result.removedCount > 0) && autoValidate) {
+      if ((result.addedCount > 0 || result.removedCount > 0 || result.updatedCount > 0) && autoValidate) {
         const validation = await validateConfig();
         if (validation.ok) {
           await reloadConfig().catch(() => {});
@@ -243,7 +260,8 @@ export function createWebServer({
         envVarName: body.envVarName || '',
         models: Array.isArray(body.models) ? body.models : [],
         setAsDefaultModelAlias: body.setAsDefaultModelAlias || null,
-        desktopLabels: typeof body.desktopLabels === 'boolean' ? body.desktopLabels : null,
+        desktopLabels:
+          body.labelStyle ?? (typeof body.desktopLabels === 'boolean' ? body.desktopLabels : null),
       });
       const validation = await runOptionalValidation(result.backup);
       if (!validation.ok) {
@@ -297,6 +315,7 @@ export function createWebServer({
       const remote = await fetchRemoteModels({
         baseURL: provider.baseURL,
         apiKey,
+        apiFormat: provider.apiFormat || 'openai',
         probeUnknown: body.probeUnknown !== false,
         fetchImpl,
       });
@@ -351,7 +370,7 @@ export function createWebServer({
       });
 
       const resSave = await store.upsertModels(providerId, built, {
-        desktopLabels: typeof body.desktopLabels === 'boolean' ? body.desktopLabels : null,
+        desktopLabels: body.labelStyle ?? (typeof body.desktopLabels === 'boolean' ? body.desktopLabels : null),
       });
       const validation = await runOptionalValidation(resSave.backup);
       if (!validation.ok) {
@@ -389,6 +408,7 @@ export function createWebServer({
       const remote = await fetchRemoteModels({
         baseURL: provider.baseURL,
         apiKey,
+        apiFormat: provider.apiFormat || 'openai',
         probeUnknown: true,
         fetchImpl,
       });
@@ -401,7 +421,10 @@ export function createWebServer({
       let syncResult = null;
       let validation = { checked: false, ok: true, rolledBack: false };
       if (latestState.settings?.desktopLabels !== false) {
-        syncResult = await store.syncDesktopLabels({ providerId, enabled: true });
+        syncResult = await store.syncDesktopLabels({
+          providerId,
+          labelStyle: latestState.settings?.desktopLabelStyle || 'brackets',
+        });
         validation = await runOptionalValidation(syncResult.backup);
         if (!validation.ok) {
           sendJson(res, 422, {
@@ -424,9 +447,17 @@ export function createWebServer({
 
     if (method === 'POST' && pathname === '/api/desktop-labels') {
       const body = await readJsonBody(req);
+      const prevState = await store.loadState();
+      const prevStyle = prevState.settings?.desktopLabelStyle || 'brackets';
+      const catalog =
+        autoValidate && !body.skipCatalogDedup
+          ? await listCatalogModels().catch(() => ({ byProvider: null }))
+          : { byProvider: body.catalogModelsByProvider ?? null };
       const result = await store.syncDesktopLabels({
         providerId: body.providerId || null,
+        labelStyle: body.labelStyle || null,
         enabled: typeof body.enabled === 'boolean' ? body.enabled : null,
+        catalogModelsByProvider: catalog?.byProvider ?? null,
       });
       const validation = await runOptionalValidation(result.backup);
       if (!validation.ok) {
@@ -436,6 +467,67 @@ export function createWebServer({
         });
         return;
       }
+      let badgeFont = null;
+      if (result.labelStyle === 'pills') {
+        badgeFont = await installColorPillFont(badgeFontOverrides).catch((err) => ({
+          ok: false,
+          error: err.message,
+        }));
+      } else if (prevStyle === 'pills' && result.labelStyle !== 'pills') {
+        badgeFont = await restoreColorPillFont(badgeFontOverrides).catch((err) => ({
+          ok: false,
+          error: err.message,
+        }));
+      }
+      await reloadConfig().catch(() => {});
+      sendJson(res, 200, { ok: true, ...result, badgeFont, validation });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/visibility') {
+      const body = await readJsonBody(req);
+      const result = await store.setModelsVisibility({
+        scope: body.scope || 'all',
+        enabled: body.enabled !== false,
+        persistRule: body.persistRule !== false,
+      });
+      const validation = await runOptionalValidation(result.backup);
+      if (!validation.ok) {
+        sendJson(res, 422, {
+          error: `OpenCode config validation failed: ${validation.error}`,
+          validation,
+        });
+        return;
+      }
+      await reloadConfig().catch(() => {});
+      sendJson(res, 200, { ok: true, ...result, validation });
+      return;
+    }
+
+    const visibilityMatch = pathname.match(/^\/api\/providers\/([^/]+)\/visibility$/);
+    if (method === 'POST' && visibilityMatch) {
+      const providerId = decodeURIComponent(visibilityMatch[1]);
+      const body = await readJsonBody(req);
+      const result = await store.setModelsVisibility({
+        providerId,
+        scope: body.scope || 'all',
+        enabled: body.enabled !== false,
+        aliases: Array.isArray(body.aliases)
+          ? body.aliases
+          : body.alias
+            ? [body.alias]
+            : null,
+        persistRule: body.persistRule !== false,
+      });
+      const validation = await runOptionalValidation(result.backup);
+      if (!validation.ok) {
+        sendJson(res, 422, {
+          error: `OpenCode config validation failed: ${validation.error}`,
+          validation,
+        });
+        return;
+      }
+      await reloadConfig().catch(() => {});
       sendJson(res, 200, { ok: true, ...result, validation });
       return;
     }
@@ -484,12 +576,19 @@ export function createWebServer({
     if (method === 'POST' && pathname === '/api/fetch-models') {
       const body = await readJsonBody(req);
       let apiKey = body.apiKey ?? '';
-      if (!apiKey && body.providerId) {
-        apiKey = await store.getResolvedApiKey(body.providerId);
+      let apiFormat = body.apiFormat || '';
+      if (body.providerId) {
+        if (!apiKey) apiKey = await store.getResolvedApiKey(body.providerId);
+        if (!apiFormat) {
+          const st = await store.loadState();
+          apiFormat = st.providers?.[body.providerId]?.apiFormat || '';
+        }
       }
+      apiFormat = inferApiFormat(body.packageName || '', apiFormat);
       const result = await fetchRemoteModels({
         baseURL: body.baseURL,
         apiKey,
+        apiFormat,
         probeUnknown: body.probeUnknown !== false,
         fetchImpl,
       });
@@ -503,13 +602,20 @@ export function createWebServer({
     if (method === 'POST' && pathname === '/api/test-connection') {
       const body = await readJsonBody(req);
       let apiKey = body.apiKey ?? '';
-      if (!apiKey && body.providerId) {
-        apiKey = await store.getResolvedApiKey(body.providerId);
+      let apiFormat = body.apiFormat || '';
+      if (body.providerId) {
+        if (!apiKey) apiKey = await store.getResolvedApiKey(body.providerId);
+        if (!apiFormat) {
+          const st = await store.loadState();
+          apiFormat = st.providers?.[body.providerId]?.apiFormat || '';
+        }
       }
+      apiFormat = inferApiFormat(body.packageName || '', apiFormat);
       const result = await testProviderConnection({
         baseURL: body.baseURL,
         apiKey,
         modelId: body.modelId || '',
+        apiFormat,
         fetchImpl,
       });
       sendJson(res, 200, result);

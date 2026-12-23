@@ -779,9 +779,55 @@ h1 {
 }
 
 .tier-tab.active {
-  background: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.14);
   color: var(--text);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+.vis-pills .tier-tab[data-global-vis='free-only'].active,
+.vis-pills .tier-tab[data-scope='free-only'].active,
+.vis-pills .tier-tab[data-global-vis='all'][data-enabled='true'].active,
+.vis-pills .tier-tab[data-scope='all'][data-enabled='true'].active {
+  background: linear-gradient(180deg, rgba(16, 185, 129, 0.28) 0%, rgba(16, 185, 129, 0.16) 100%);
+  color: #6ee7b7;
+  box-shadow:
+    inset 0 1px 0 rgba(167, 243, 208, 0.24),
+    0 0 0 1px rgba(52, 211, 153, 0.42);
+}
+
+.vis-pills .tier-tab[data-global-vis='paid-only'].active,
+.vis-pills .tier-tab[data-scope='paid-only'].active {
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.26) 0%, rgba(245, 158, 11, 0.14) 100%);
+  color: #fcd34d;
+  box-shadow:
+    inset 0 1px 0 rgba(253, 230, 138, 0.22),
+    0 0 0 1px rgba(251, 191, 36, 0.38);
+}
+
+.vis-pills .tier-tab[data-global-vis='all'][data-enabled='false'].active,
+.vis-pills .tier-tab[data-scope='all'][data-enabled='false'].active {
+  background: linear-gradient(180deg, rgba(244, 63, 94, 0.24) 0%, rgba(244, 63, 94, 0.12) 100%);
+  color: #fda4af;
+  box-shadow:
+    inset 0 1px 0 rgba(254, 205, 211, 0.18),
+    0 0 0 1px rgba(251, 113, 133, 0.38);
+}
+
+.tier-tab.is-busy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-soft);
+}
+
+.tier-tab.is-busy::before {
+  content: '';
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  border: 1.5px solid currentColor;
+  border-top-color: transparent;
+  animation: spin 650ms linear infinite;
 }
 
 /* Provider Models Toolbar & Scroll Table */
@@ -820,7 +866,18 @@ h1 {
   gap: 12px;
   padding: 11px 20px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-  transition: background-color 140ms ease;
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.model-row--disabled {
+  opacity: 0.58;
+}
+
+.vis-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
 }
 
 .model-row:last-child {

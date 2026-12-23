@@ -22,10 +22,15 @@ A zero-dependency cross-platform (**Linux**, **macOS**, **Windows**) Web UI & Te
 - **Automatic Provider Sync**
   - Keeps your local model list synced with each provider's upstream `/models` endpoint — automatically adding newly released models and removing deprecated/deleted models.
   - Fail-safe: never deletes local models if an upstream request fails or returns an empty list, and prunes old auto-sync backups automatically.
-- **OpenCode Desktop UI Integration (Reversible ASAR Enhancement)**
-  - **Native Pill Chips:** Displays compact boxed pills (`Free`, `Paid`, `Thinking`, `Vision`, `Image`, `Video`, `Audio`, `Embed`, `Code`) inside OpenCode Desktop's Model Selector, Command Palette, Manage Models list, and composer bar (with an optional `[FREE · thinking · vision]` bracket-text fallback mode).
-  - **Manage Models Bulk Free/Paid Toggles:** Adds **Enable all free models**, **Disable all free models**, **Enable all paid models**, and **Disable all paid models** directly inside every provider's `...` menu in OpenCode Desktop.
-  - **Rule-Aware Auto-Visibility:** Remembers your per-provider Free/Paid/All choices so newly synced models automatically follow your chosen visibility rule without losing any manual per-model overrides.
+- **OpenCode Desktop UI Integration (Rune & Legacy Electron):**
+  - **Color Pills (`OpenCode UI Badges` Font):** Installs the `OpenCodeUIBadges.ttf` multi-color OpenType (`COLR`/`CPAL` + `GSUB` `liga`) font cleanly across **Linux** (`~/.local/share/fonts` + `fc-cache`), **macOS** (`~/Library/Fonts`), and **Windows** (`%LOCALAPPDATA%\Microsoft\Windows\Fonts`) and binds `appearance.sans` inside Rune's `opencode.sqlite` so `· Free · Thinking · Vision ...` render as full-height colored pill chips (`Free` in OpenCode Blue `#63acf9` + pastel tags) across all updates. Also supports plain `Clean Tags` (`· Free · Thinking`), `Bracket Text` (`[FREE · thinking]`), and clean names (`Labels Off`).
+  - **Built-in Catalog Deduplication:** Automatically hides unlabeled OpenCode built-in catalog duplicates (`{ disabled: true }` tombstones) while keeping Configurer model counts exact.
+  - **Rule-Aware Global & Per-Provider Visibility (`All On`, `Free Only`, `Paid Only`, `All Off`):** Remembers per-provider visibility rules (`settings.providerRules`) so newly added free/paid models and upstream tier flips automatically follow your rule, and auto-promotes legacy V1 `opencode.jsonc` providers to V2 `opencode.json` so OpenCode `v2.6+` hides disabled models reliably.
+  - **Legacy Electron ASAR Patch (v2.5.x):** When an Electron `app.asar` bundle is detected, optionally patches native UI chips and **Manage models** `...` Free/Paid bulk actions with full `.configurer-orig` backup/restore.
+- **Anthropic-Compatible & OpenAI-Compatible Endpoints:** Full support for `/v1/models` and Anthropic `/v1/messages` connection tests & billing-tier probes.
+- **Update-Immune Auto-Sync, CLI Shims & FCC Auto-Start:**
+  - Keeps your model list synced automatically every **10 minutes** via background Web/Sync daemon (`--no-open`), with one-click OS login autostart (**Windows** Startup `.vbs`, **Linux** XDG `~/.config/autostart/opencode-configurer.desktop`, **macOS** `~/Library/LaunchAgents/com.opencode.configurer.plist`).
+  - Keeps OpenCode CLI discovery and global npm `@opencode/cli` shims aligned with the newest staged Rune/Desktop sidecar (`rune-opencode.stable/cli`) to eliminate version-mismatch errors after OpenCode Desktop auto-updates, and optionally auto-starts Free Claude Code (`fcc-server`).
 
 ---
 
@@ -70,6 +75,9 @@ npm start
 # Quick flags:
 node bin/cli.mjs --status
 node bin/cli.mjs --validate
+node bin/cli.mjs --ensure-fcc
+node bin/cli.mjs --install-fcc-hooks
+node bin/cli.mjs --install-autostart
 ```
 
 ### Global Install (Optional)
@@ -84,28 +92,30 @@ opencode-configurer       # Starts CLI
 
 ---
 
-## Linux Configuration & OpenCode Desktop Notes
+## Linux & macOS Configuration
 
-OpenCode Configurer works natively on Linux and follows XDG Base Directory conventions:
+OpenCode Configurer works natively on **Linux**, **macOS**, and **Windows** and follows XDG Base Directory and macOS conventions:
 
-| Item | Default Path | Override Env Variable |
+| Item | Linux Default | macOS Default |
 |---|---|---|
-| OpenCode Configs (`opencode.json`, `opencode.jsonc`) | `${XDG_CONFIG_HOME:-~/.config}/opencode/` | `XDG_CONFIG_HOME` |
-| Auth Store (`auth.json`) | `${XDG_DATA_HOME:-~/.local/share}/opencode/` | `XDG_DATA_HOME` |
-| OpenCode CLI Binary | `opencode` in `PATH`, `~/.opencode/bin/opencode`, `~/.local/bin/opencode`, `/usr/local/bin/opencode` | `OPENCODE_BIN` |
-| OpenCode Desktop ASAR | Probes `/opt/OpenCode/resources/app.asar`, `/usr/lib/opencode/resources/app.asar`, `~/.local/share/opencode-desktop/resources/app.asar`, etc. | `OPENCODE_DESKTOP_ASAR` |
+| OpenCode Configs (`opencode.json`, `opencode.jsonc`) | `${XDG_CONFIG_HOME:-~/.config}/opencode/` | `~/.config/opencode/` (or `XDG_CONFIG_HOME`) |
+| Auth Store (`auth.json`) | `${XDG_DATA_HOME:-~/.local/share}/opencode/` | `~/.local/share/opencode/` (or `XDG_DATA_HOME`) |
+| Rune Desktop SQLite & Staged CLI | `${XDG_DATA_HOME:-~/.local/share}/rune-opencode.stable/` | `~/Library/Application Support/rune-opencode.stable/` |
+| Color Pills Font (`OpenCodeUIBadges.ttf`) | `${XDG_DATA_HOME:-~/.local/share}/fonts/` | `~/Library/Fonts/` |
+| Background Auto-Sync Autostart | `${XDG_CONFIG_HOME:-~/.config}/autostart/opencode-configurer.desktop` | `~/Library/LaunchAgents/com.opencode.configurer.plist` |
+| OpenCode CLI Binary Discovery | `OPENCODE_BIN`, `rune-opencode.stable/cli`, `/opt/OpenCode/opencode-cli`, `~/.opencode/bin/opencode`, `~/.local/bin/opencode`, `/usr/local/bin/opencode` | `OPENCODE_BIN`, `rune-opencode.stable/cli`, `/Applications/OpenCode.app/Contents/MacOS/opencode-cli`, `/opt/homebrew/bin/opencode`, `/usr/local/bin/opencode` |
+| Legacy Electron Desktop ASAR (v2.5.x) | `/opt/OpenCode/resources/app.asar`, `/usr/lib/opencode/resources/app.asar`, `~/.local/share/opencode-desktop/resources/app.asar` | `/Applications/OpenCode.app/Contents/Resources/app.asar`, `~/Applications/OpenCode.app/Contents/Resources/app.asar` |
 
-### Patching OpenCode Desktop on Linux
+### Enabling Features on Linux & macOS
 
-1. Close OpenCode Desktop completely so `app.asar` is not in use.
-2. Open the Configurer Web UI (`npm run web`) and click **Enable Native Desktop Pills** (or choose the Desktop Indicators menu in `npm start`).
-   - If your Linux package installed OpenCode Desktop under a root-owned path like `/opt/OpenCode/resources/app.asar`, run the Configurer with elevated write permissions for the one-time patch step (or point `OPENCODE_DESKTOP_ASAR` to a user-owned extract):
-     ```bash
-     sudo -E node bin/cli.mjs
-     ```
-     *(Preserve `-E` / environment or pass `--` paths carefully if your user home differs from `root`; or `sudo chown` only `resources/app.asar*` if desired.)*
-3. Original bytes are always backed up to `<asarPath>.configurer-orig` before modifying anything, and can be reverted anytime via **Restore Desktop UI** (Web UI or CLI).
-4. Future OpenCode Desktop updates replace `app.asar` with the new release; simply click **Enable / Upgrade Native Desktop Pills** once after an update.
+1. **Color Pills UI Badges:** Select **Color Pills** in the Web UI (or Desktop Indicators wizard in the CLI), then restart OpenCode Desktop once so it loads `OpenCode UI Badges`. *(For headless or minimal Linux systems without `fc-cache`, font files are still copied into `${XDG_DATA_HOME:-~/.local/share}/fonts/`.)*
+2. **Background Auto-Sync & CLI Shim Sync:**
+   ```bash
+   node bin/cli.mjs --install-autostart   # Linux XDG autostart / macOS LaunchAgent / Windows Startup
+   node bin/cli.mjs --install-fcc-hooks   # Hooks global opencode shims & aligns with newest Rune/Desktop CLI
+   ```
+   To reverse either integration anytime, run `--uninstall-autostart` or `--uninstall-fcc-hooks`.
+3. **Legacy Electron ASAR Patch (v2.5.x only):** If using an Electron OpenCode build under `/opt` or `/usr`, run `sudo -E node bin/cli.mjs` once to apply/restore the `app.asar` patch (`.configurer-orig` backup is always saved alongside `app.asar`).
 
 ---
 
@@ -126,10 +136,14 @@ When **Auto-Sync** is enabled (ON by default):
 
 ```text
 .
+├── assets/
+│   └── OpenCodeUIBadges.ttf       # Custom COLR/CPAL color-pill OpenType badge font
 ├── bin/
 │   ├── cli.mjs                    # Terminal CLI entrypoint (`opencode-configurer`)
-│   └── web.mjs                    # Local Web server entrypoint (`opencode-configurer-web`)
+│   ├── ensure-fcc.mjs             # Fast CLI-shim helper for FCC auto-start
+│   └── web.mjs                    # Local Web server & Auto-Sync daemon (`opencode-configurer-web`)
 ├── scripts/
+│   ├── build_badge_font.py        # Reproducible OpenCodeUIBadges.ttf generator
 │   ├── opencode-configurer.sh     # Linux / macOS CLI launcher
 │   └── opencode-configurer-web.sh # Linux / macOS Web UI launcher
 ├── src/
@@ -137,11 +151,13 @@ When **Auto-Sync** is enabled (ON by default):
 │   │   ├── ui.mjs                 # Terminal colors, menus & prompts
 │   │   └── wizards.mjs            # Interactive provider, auth, sync & backup wizards
 │   ├── core/
-│   │   ├── configStore.mjs        # V1/V2 config & auth store, backups, metadata & rules
-│   │   ├── desktopPatcher.mjs     # Cross-platform OpenCode Desktop ASAR patcher & restore
+│   │   ├── badgeFont.mjs          # Cross-platform font install & Rune SQLite appearance sync
+│   │   ├── configStore.mjs        # V1/V2 config & auth store, catalog dedup, rules & backups
+│   │   ├── desktopPatcher.mjs     # Rune detector + reversible Electron ASAR patcher
+│   │   ├── fccAutoStart.mjs       # Cross-platform FCC auto-start, shims & OS login autostart
 │   │   ├── jsonc.mjs              # Lightweight JSONC parser
 │   │   ├── modelClassifier.mjs    # Free/Paid tier & model nature detection + label helpers
-│   │   ├── opencodeCli.mjs        # OpenCode binary discovery, validation, reload & auth bridge
+│   │   ├── opencodeCli.mjs        # Semver-sorted OpenCode CLI/Rune resolution, validation & reload
 │   │   ├── paths.mjs              # Cross-platform config/data path resolution (XDG-aware)
 │   │   ├── presets.mjs            # Built-in provider presets & alias deduplication
 │   │   ├── providerClient.mjs     # `/models` fetching, connection tests & billing probes

@@ -6,6 +6,7 @@ import {
 } from '../core/presets.mjs';
 import { fetchRemoteModels, testProviderConnection } from '../core/providerClient.mjs';
 import { syncAllProviders } from '../core/providerSync.mjs';
+import { installColorPillFont, restoreColorPillFont } from '../core/badgeFont.mjs';
 import {
   applyDesktopPatch,
   inspectDesktopPatch,
@@ -227,6 +228,7 @@ async function pickModelsInteractive(
   {
     baseURL,
     apiKey,
+    apiFormat = 'openai',
     defaultContext,
     defaultOutput,
     providerId = null,
@@ -241,7 +243,7 @@ async function pickModelsInteractive(
 
   if (tryFetch) {
     console.log(c.dim(`Querying ${baseURL}/models (and probing untagged models for Free/Paid)...`));
-    const res = await fetchRemoteModels({ baseURL, apiKey, probeUnknown: true });
+    const res = await fetchRemoteModels({ baseURL, apiKey, apiFormat, probeUnknown: true });
     if (res.ok && res.models.length > 0) {
       if (onFetched) await onFetched(res.models);
 
@@ -467,7 +469,7 @@ export async function runAddProviderWizard(prompt, store) {
     'Choose a provider preset or Custom API:',
     PROVIDER_PRESETS.map((p) => ({
       label: p.label,
-      hint: p.baseURL || 'enter any OpenAI-compatible base URL',
+      hint: p.baseURL || `enter any ${p.apiFormat === 'anthropic' ? 'Anthropic' : 'OpenAI'}-compatible base URL`,
       preset: p,
     })),
     { allowCancel: true }
@@ -490,11 +492,14 @@ export async function runAddProviderWizard(prompt, store) {
         : 'Use lowercase letters, numbers, hyphens, or underscores.',
   });
 
-  const baseURL = await prompt.askText('Base URL (ending in /v1 for most OpenAI-compatible APIs)', {
-    defaultValue: preset.baseURL,
-    required: true,
-    validate: (v) => (/^https?:\/\/.+/i.test(v) ? null : 'Must start with http:// or https://'),
-  });
+  const baseURL = await prompt.askText(
+    `Base URL (ending in /v1 for most ${preset.apiFormat === 'anthropic' ? 'Anthropic' : 'OpenAI'}-compatible APIs)`,
+    {
+      defaultValue: preset.baseURL,
+      required: true,
+      validate: (v) => (/^https?:\/\/.+/i.test(v) ? null : 'Must start with http:// or https://'),
+    }
+  );
 
   const authType = await prompt.askChoice('How should the API key be stored?', [
     {
@@ -536,6 +541,7 @@ export async function runAddProviderWizard(prompt, store) {
   const models = await pickModelsInteractive(prompt, {
     baseURL,
     apiKey: runtimeKeyForTest,
+    apiFormat: preset.apiFormat || 'openai',
     defaultContext: preset.defaultContext,
     defaultOutput: preset.defaultOutput,
   });
@@ -552,6 +558,7 @@ export async function runAddProviderWizard(prompt, store) {
       baseURL,
       apiKey: runtimeKeyForTest,
       modelId: firstModel.modelID,
+      apiFormat: preset.apiFormat || 'openai',
     });
     if (testRes.ok) {
       printSuccess(
@@ -631,6 +638,7 @@ export async function runAddModelToExistingWizard(prompt, store) {
   const models = await pickModelsInteractive(prompt, {
     baseURL: p.baseURL,
     apiKey,
+    apiFormat: p.apiFormat || 'openai',
     defaultContext: 128000,
     defaultOutput: 16384,
     providerId: p.id,
@@ -728,7 +736,12 @@ export async function runTestConnectionWizard(prompt, store) {
 
   const apiKey = await store.getResolvedApiKey(p.id);
   console.log(c.dim(`Testing ${p.baseURL}...`));
-  const res = await testProviderConnection({ baseURL: p.baseURL, apiKey, modelId });
+  const res = await testProviderConnection({
+    baseURL: p.baseURL,
+    apiKey,
+    modelId,
+    apiFormat: p.apiFormat || 'openai',
+  });
 
   if (res.ok) {
     printSuccess(
@@ -862,52 +875,66 @@ export async function runDesktopLabelsWizard(prompt, store) {
   printSection('OpenCode Desktop Indicators & Native Capabilities');
   const [state, patchStatus] = await Promise.all([
     store.loadState(),
-    inspectDesktopPatch().catch(() => ({ installed: false, patched: false })),
+    inspectDesktopPatch().catch(() => ({ installed: false, patched: false, engine: 'none' })),
   ]);
   const providers = Object.values(state.providers);
-  const currentlyOn = state.settings?.desktopLabels !== false;
+  const currentStyle = state.settings?.desktopLabelStyle || (state.settings?.desktopLabels === false ? 'none' : 'brackets');
   console.log(
-    `  Native Desktop Pills : ${
-      !patchStatus.installed
-        ? c.dim('OpenCode Desktop not found')
-        : patchStatus.patched
-          ? c.green('Installed (native Free/Paid/Thinking/Vision pills + Manage Free/Paid)')
-          : c.yellow('Not installed yet')
+    `  Desktop Engine       : ${
+      patchStatus.engine === 'rune'
+        ? c.green(`Native Rune (${patchStatus.desktopVersion || 'latest'}) — config-driven`)
+        : !patchStatus.installed
+          ? c.dim('OpenCode Desktop not found')
+          : patchStatus.patched
+            ? c.green('Electron (ASAR Pills Active)')
+            : c.yellow('Electron (ASAR Unpatched)')
     }`
   );
   console.log(
-    `  Bracket Text Fallback: ${currentlyOn ? c.green('Enabled [FREE · thinking · vision]') : c.dim('Disabled (clean model names)')}`
+    `  Current Label Style  : ${
+      currentStyle === 'pills'
+        ? c.green('Color Pills (OpenCode UI Badges multi-color font)')
+        : currentStyle === 'clean'
+          ? c.green('Clean Tags (· Free · Thinking · Vision)')
+          : currentStyle === 'brackets'
+            ? c.green('Bracket Text ([FREE · thinking · vision])')
+            : c.dim('Off (clean names)')
+    }`
   );
 
   const options = [];
   if (patchStatus.installed && patchStatus.canPatch && !patchStatus.patched) {
     options.push({
-      label: 'Install Native OpenCode Desktop Pills + Free/Paid Manage options (Recommended)',
+      label: 'Install Native OpenCode Desktop Pills + Free/Paid Manage options (Electron)',
       mode: 'patch-install',
     });
   } else if (patchStatus.installed && patchStatus.patched && patchStatus.hasBackup) {
     options.push({
-      label: 'Restore original unpatched OpenCode Desktop UI',
+      label: 'Restore original unpatched OpenCode Desktop UI (Electron)',
       mode: 'patch-restore',
     });
   }
   if (providers.length > 0) {
     options.push(
       {
-        label: 'Sync native capabilities & cost metadata (keep clean model names)',
-        mode: 'sync-clean',
+        label: 'Use Color Pills (multi-color pastel pills via OpenCode UI Badges font)',
+        mode: 'sync-color-pills',
       },
       {
-        label: 'Enable & sync [FREE · thinking · vision] bracket text fallback (all providers)',
+        label: 'Use Clean Tags (· Free · Thinking · Vision) across all providers',
+        mode: 'sync-clean-tags',
+      },
+      {
+        label: 'Use Bracket Text ([FREE · thinking · vision]) across all providers',
         mode: 'sync-all',
+      },
+      {
+        label: 'Use clean names only (strip indicators, keep capabilities & cost)',
+        mode: 'strip-all',
       },
       {
         label: 'Refresh /models tags & sync one provider',
         mode: 'sync-one',
-      },
-      {
-        label: 'Strip [FREE · thinking · vision] bracket text from model names',
-        mode: 'strip-all',
       }
     );
   }
@@ -924,7 +951,7 @@ export async function runDesktopLabelsWizard(prompt, store) {
 
   if (choice.mode === 'patch-install') {
     await applyDesktopPatch();
-    const res = await store.syncDesktopLabels({ enabled: false });
+    const res = await store.syncDesktopLabels({ labelStyle: 'none' });
     printSuccess(
       `Patched OpenCode Desktop with native pills & Free/Paid bulk toggles (cleaned ${res.updatedModels} model name(s)).`
     );
@@ -939,26 +966,44 @@ export async function runDesktopLabelsWizard(prompt, store) {
     return;
   }
 
-  if (choice.mode === 'sync-clean') {
-    const res = await store.syncDesktopLabels({ enabled: false });
-    printSuccess(`Synced capabilities & cost on ${res.updatedModels} model(s) with clean names.`);
+  if (choice.mode === 'sync-color-pills') {
+    const fontRes = await installColorPillFont();
+    const res = await store.syncDesktopLabels({ labelStyle: 'pills' });
+    printSuccess(
+      `Installed ${fontRes.fontFamily} font and applied Color Pills on ${res.updatedModels} model(s) across ${res.updatedProviders} provider(s).`
+    );
+    if (fontRes.desktopRunning) {
+      printWarn('Restart OpenCode Desktop once so it loads the OpenCode UI Badges font.');
+    }
+    await validateAndOptionallyReload(prompt, store, res.backup);
+    return;
+  }
+
+  if (choice.mode === 'sync-clean-tags') {
+    if (currentStyle === 'pills') await restoreColorPillFont().catch(() => {});
+    const res = await store.syncDesktopLabels({ labelStyle: 'clean' });
+    printSuccess(
+      `Applied Clean Tags (· Free · Thinking · Vision) on ${res.updatedModels} model(s) across ${res.updatedProviders} provider(s).`
+    );
     await validateAndOptionallyReload(prompt, store, res.backup);
     return;
   }
 
   if (choice.mode === 'sync-all') {
-    const res = await store.syncDesktopLabels({ enabled: true });
+    if (currentStyle === 'pills') await restoreColorPillFont().catch(() => {});
+    const res = await store.syncDesktopLabels({ labelStyle: 'brackets' });
     printSuccess(
-      `Synced OpenCode Desktop labels & capabilities on ${res.updatedModels} model(s) across ${res.updatedProviders} provider(s).`
+      `Applied Bracket Text ([FREE · thinking]) on ${res.updatedModels} model(s) across ${res.updatedProviders} provider(s).`
     );
     await validateAndOptionallyReload(prompt, store, res.backup);
     return;
   }
 
   if (choice.mode === 'strip-all') {
-    const res = await store.syncDesktopLabels({ enabled: false });
+    if (currentStyle === 'pills') await restoreColorPillFont().catch(() => {});
+    const res = await store.syncDesktopLabels({ labelStyle: 'none' });
     printSuccess(
-      `Stripped bracket labels from ${res.updatedModels} model(s) (native capabilities & cost preserved).`
+      `Stripped indicators from ${res.updatedModels} model(s) (native capabilities & cost preserved).`
     );
     await validateAndOptionallyReload(prompt, store, res.backup);
     return;
@@ -979,7 +1024,12 @@ export async function runDesktopLabelsWizard(prompt, store) {
   if (p.baseURL) {
     console.log(c.dim(`Querying ${p.baseURL}/models for latest pricing & capability metadata...`));
     const apiKey = await store.getResolvedApiKey(p.id);
-    const remote = await fetchRemoteModels({ baseURL: p.baseURL, apiKey, probeUnknown: true });
+    const remote = await fetchRemoteModels({
+      baseURL: p.baseURL,
+      apiKey,
+      apiFormat: p.apiFormat || 'openai',
+      probeUnknown: true,
+    });
     if (remote.ok && remote.models.length > 0) {
       await store.saveProviderModelsMetadata(p.id, remote.models);
       printSuccess(`Detected metadata for ${remote.models.length} remote model(s).`);
@@ -988,8 +1038,53 @@ export async function runDesktopLabelsWizard(prompt, store) {
     }
   }
 
-  const res = await store.syncDesktopLabels({ providerId: p.id, enabled: true });
+  const res = await store.syncDesktopLabels({ providerId: p.id });
   printSuccess(`Synced ${res.updatedModels} model(s) for "${p.name}".`);
+  await validateAndOptionallyReload(prompt, store, res.backup);
+}
+
+export async function runVisibilityWizard(prompt, store) {
+  printSection('Model Visibility (All On / Free Only / Paid Only / All Off)');
+  const state = await store.loadState();
+  const providers = Object.values(state.providers);
+  if (providers.length === 0) {
+    printWarn('No configured providers found.');
+    return;
+  }
+
+  const target = await prompt.askChoice(
+    'Apply visibility rule to:',
+    [
+      { label: 'All configured providers', providerId: null },
+      ...providers.map((p) => {
+        const models = Object.values(p.models);
+        const active = models.filter((m) => !m.disabled).length;
+        return { label: `${p.name} [${p.id}]`, hint: `${active}/${models.length} active`, providerId: p.id };
+      }),
+    ],
+    { allowCancel: true }
+  );
+  if (!target) return;
+
+  const action = await prompt.askChoice(
+    'Choose visibility mode:',
+    [
+      { label: 'Enable ALL models (All On)', scope: 'all', enabled: true },
+      { label: 'Enable FREE models only (hide Paid)', scope: 'free-only', enabled: true },
+      { label: 'Enable PAID models only (hide Free)', scope: 'paid-only', enabled: true },
+      { label: 'Disable ALL models (All Off)', scope: 'all', enabled: false },
+    ],
+    { allowCancel: true }
+  );
+  if (!action) return;
+
+  const res = await store.setModelsVisibility({
+    providerId: target.providerId,
+    scope: action.scope,
+    enabled: action.enabled,
+    persistRule: true,
+  });
+  printSuccess(`Updated ${res.updatedModels} model(s) natively in OpenCode config.`);
   await validateAndOptionallyReload(prompt, store, res.backup);
 }
 

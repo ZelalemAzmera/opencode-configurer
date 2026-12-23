@@ -155,7 +155,42 @@ test('formatDesktopModelName and stripDesktopLabels round-trip cleanly without c
   assert.equal(stripDesktopLabels('Custom Model [v2]'), 'Custom Model [v2]');
   assert.equal(
     formatDesktopModelName('Gemma 3', { pricingTier: 'unknown', natures: ['text'] }, true),
-    'Gemma 3'
+    'Gemma 3 [text]'
+  );
+  assert.equal(
+    formatDesktopModelName('Gemma 3', { pricingTier: 'unknown', natures: [] }, 'pills'),
+    'Gemma 3 · Text'
+  );
+
+  // Color Pills (bracket-free `· Tag` ligature format), Clean Tags & Icon Pills round-trip
+  const pillLabeled = formatDesktopModelName(
+    'DeepSeek R1',
+    { pricingTier: 'free', natures: ['thinking', 'vision'] },
+    'pills'
+  );
+  assert.equal(pillLabeled, 'DeepSeek R1 · Free · Thinking · Vision');
+  assert.equal(stripDesktopLabels(pillLabeled), 'DeepSeek R1');
+  assert.equal(stripDesktopLabels('Legacy Model \uF8F0 \uF8F2'), 'Legacy Model');
+  assert.equal(stripDesktopLabels('Legacy Model [Free] [Thinking]'), 'Legacy Model');
+
+  const cleanLabeled = formatDesktopModelName(
+    pillLabeled,
+    { pricingTier: 'free', natures: ['thinking', 'vision'] },
+    'clean'
+  );
+  assert.equal(cleanLabeled, 'DeepSeek R1 · Free · Thinking · Vision');
+  assert.equal(stripDesktopLabels(cleanLabeled), 'DeepSeek R1');
+
+  const iconLabeled = formatDesktopModelName(
+    cleanLabeled,
+    { pricingTier: 'free', natures: ['thinking', 'vision'] },
+    'icons'
+  );
+  assert.equal(iconLabeled, 'DeepSeek R1 · 🆓 🧠 👁️');
+  assert.equal(stripDesktopLabels(iconLabeled), 'DeepSeek R1');
+  assert.equal(
+    formatDesktopModelName(iconLabeled, { pricingTier: 'free', natures: ['thinking', 'vision'] }, 'brackets'),
+    'DeepSeek R1 [FREE · thinking · vision]'
   );
 });
 

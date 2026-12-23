@@ -18,6 +18,11 @@ async function startTestServer(t, { validateResult = { ok: true, documentCount: 
     store,
     validateConfig: async () => validateResult,
     reloadConfig: async () => ({ ok: true, output: 'reloaded', error: null }),
+    badgeFontOverrides: {
+      userFontsDir: path.join(root, 'fonts'),
+      desktopDbPath: path.join(root, 'opencode.sqlite'),
+      skipOsRegistration: true,
+    },
     fetchImpl: async (url) => {
       if (url.endsWith('/models')) {
         return new Response(
@@ -316,4 +321,81 @@ test('web API supports filterTier=free, filterTier=paid, and /refresh-metadata',
   afterSyncState = await (await fetch(`${baseUrl}/api/state`)).json();
   assert.equal(afterSyncState.settings.desktopLabels, false);
   assert.equal(afterSyncState.providers.tierprov.models['test-model-1'].name, 'test-model-1');
+
+  // Toggle visibility via /api/providers/:id/visibility (free-only) & single model toggle
+  const freeOnlyVis = await (
+    await fetch(`${baseUrl}/api/providers/tierprov/visibility`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'free-only', persistRule: true }),
+    })
+  ).json();
+  assert.equal(freeOnlyVis.ok, true);
+  assert.equal(freeOnlyVis.updatedModels, 1);
+
+  let visState = await (await fetch(`${baseUrl}/api/state`)).json();
+  assert.equal(visState.providers.tierprov.models['test-model-1'].disabled, false);
+  assert.equal(visState.providers.tierprov.models['test-model-2'].disabled, true);
+
+  const singleOn = await (
+    await fetch(`${baseUrl}/api/providers/tierprov/visibility`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'model', alias: 'test-model-2', enabled: true, persistRule: false }),
+    })
+  ).json();
+  assert.equal(singleOn.ok, true);
+
+  visState = await (await fetch(`${baseUrl}/api/state`)).json();
+  assert.equal(visState.providers.tierprov.models['test-model-2'].disabled, false);
+
+  // Switch Desktop labelStyle to Color Pills, then Clean Tags, and verify Anthropic-compatible provider creation
+  const pillsRes = await (
+    await fetch(`${baseUrl}/api/desktop-labels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ labelStyle: 'pills' }),
+    })
+  ).json();
+  assert.equal(pillsRes.ok, true);
+  assert.equal(pillsRes.labelStyle, 'pills');
+  assert.equal(pillsRes.badgeFont.ok, true);
+
+  visState = await (await fetch(`${baseUrl}/api/state`)).json();
+  assert.equal(visState.settings.desktopLabelStyle, 'pills');
+  assert.equal(visState.providers.tierprov.models['test-model-1'].name, 'test-model-1 · Free · Thinking');
+
+  const cleanRes = await (
+    await fetch(`${baseUrl}/api/desktop-labels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ labelStyle: 'clean' }),
+    })
+  ).json();
+  assert.equal(cleanRes.ok, true);
+  assert.equal(cleanRes.labelStyle, 'clean');
+
+  visState = await (await fetch(`${baseUrl}/api/state`)).json();
+  assert.equal(visState.settings.desktopLabelStyle, 'clean');
+  assert.equal(visState.providers.tierprov.models['test-model-1'].name, 'test-model-1 · Free · Thinking');
+
+  const anthSave = await (
+    await fetch(`${baseUrl}/api/providers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'anth-custom',
+        name: 'Anthropic Proxy',
+        baseURL: 'https://claude.proxy.local/v1',
+        packageName: '@opencode/ai/providers/anthropic-compatible',
+        authMode: 'authJson',
+        apiKey: 'anth-key-1234',
+        models: [{ alias: 'claude-sonnet', name: 'Claude Sonnet', modelID: 'claude-sonnet-4-5' }],
+      }),
+    })
+  ).json();
+  assert.equal(anthSave.ok, true);
+  visState = await (await fetch(`${baseUrl}/api/state`)).json();
+  assert.equal(visState.providers['anth-custom'].apiFormat, 'anthropic');
+  assert.equal(visState.providers['anth-custom'].packageName, '@opencode/ai/providers/anthropic-compatible');
 });

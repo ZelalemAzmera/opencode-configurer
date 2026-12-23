@@ -4,8 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const DESKTOP_PATCH_MARKER = '/*oc-cfg-patch-v4*/';
-const LEGACY_PATCH_MARKERS = ['/*oc-cfg-patch-v1*/', '/*oc-cfg-patch-v2*/', '/*oc-cfg-patch-v3*/'];
+export const DESKTOP_PATCH_MARKER = '/*oc-cfg-patch-v5*/';
+const LEGACY_PATCH_MARKERS = [
+  '/*oc-cfg-patch-v1*/',
+  '/*oc-cfg-patch-v2*/',
+  '/*oc-cfg-patch-v3*/',
+  '/*oc-cfg-patch-v4*/',
+];
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SHARED_CORE_MODULES = [
   'jsonc.mjs',
@@ -16,6 +21,7 @@ const SHARED_CORE_MODULES = [
   'opencodeCli.mjs',
   'configStore.mjs',
   'providerSync.mjs',
+  'fccAutoStart.mjs',
 ];
 const DEFAULT_SOLID_EXPORTS = {
   createComponent: 'Kv',
@@ -743,16 +749,86 @@ export function patchDropzoneJs(source, badgeFilename) {
     );
 }
 
+export function resolveDefaultDesktopExePaths(
+  platform = process.platform,
+  env = process.env,
+  homeDir = os.homedir()
+) {
+  const candidates = [];
+  if (platform === 'win32') {
+    const localAppData = env?.LOCALAPPDATA ?? path.join(env?.USERPROFILE ?? homeDir ?? '', 'AppData', 'Local');
+    candidates.push(
+      path.join(localAppData, 'Programs', 'ai.opencode.desktop', 'opencode-desktop.exe'),
+      path.join(localAppData, 'Programs', 'OpenCode', 'opencode-desktop.exe')
+    );
+  } else if (platform === 'linux') {
+    const dataHome = env?.XDG_DATA_HOME?.trim() || path.join(homeDir, '.local', 'share');
+    candidates.push(
+      '/opt/OpenCode/opencode-desktop',
+      '/usr/lib/opencode/opencode-desktop',
+      '/usr/local/bin/opencode-desktop',
+      '/usr/bin/opencode-desktop',
+      path.join(dataHome, 'opencode-desktop', 'opencode-desktop'),
+      path.join(dataHome, 'ai.opencode.desktop', 'opencode-desktop'),
+      '/app/opencode-desktop'
+    );
+  } else if (platform === 'darwin') {
+    candidates.push(
+      '/Applications/OpenCode.app/Contents/MacOS/opencode-desktop',
+      path.join(homeDir, 'Applications', 'OpenCode.app', 'Contents', 'MacOS', 'opencode-desktop')
+    );
+  }
+  return Array.from(new Set(candidates.filter(Boolean)));
+}
+
+async function detectRuneDesktopInstall() {
+  for (const exePath of resolveDefaultDesktopExePaths()) {
+    try {
+      await fs.access(exePath);
+      let version = null;
+      try {
+        version = (await fs.readFile(path.join(path.dirname(exePath), 'opencode-cli.version'), 'utf8')).trim() || null;
+      } catch {
+        version = null;
+      }
+      return { installed: true, exePath, version };
+    } catch {
+      // Check next candidate.
+    }
+  }
+  return { installed: false, exePath: '', version: null };
+}
+
 export async function inspectDesktopPatch(asarPath) {
   const targetPath = await resolveExistingAsarPath(asarPath);
   const backupPath = targetPath ? `${targetPath}.configurer-orig` : '';
   if (!targetPath) {
-    return { supported: false, installed: false, patched: false, hasBackup: false, asarPath: '' };
+    const rune = !asarPath ? await detectRuneDesktopInstall() : { installed: false };
+    return {
+      supported: false,
+      installed: false,
+      patched: false,
+      hasBackup: false,
+      asarPath: '',
+      engine: rune.installed ? 'rune' : 'none',
+      desktopExePath: rune.exePath || '',
+      desktopVersion: rune.version || null,
+    };
   }
   try {
     await fs.access(targetPath);
   } catch {
-    return { supported: true, installed: false, patched: false, hasBackup: false, asarPath: targetPath };
+    const rune = !asarPath ? await detectRuneDesktopInstall() : { installed: false };
+    return {
+      supported: !rune.installed,
+      installed: false,
+      patched: false,
+      hasBackup: false,
+      asarPath: targetPath,
+      engine: rune.installed ? 'rune' : 'none',
+      desktopExePath: rune.exePath || '',
+      desktopVersion: rune.version || null,
+    };
   }
 
   let hasBackup = false;
@@ -795,6 +871,7 @@ export async function inspectDesktopPatch(asarPath) {
     asarPath: targetPath,
     backupPath,
     targets,
+    engine: 'electron',
   };
 }
 
@@ -808,6 +885,7 @@ async function buildEmbeddedSyncFiles() {
   const runnerSrc = [
     "import fs from 'node:fs/promises';",
     "import { createConfigStore } from './configStore.mjs';",
+    "import { ensureFccServerRunning } from './fccAutoStart.mjs';",
     "import { reloadOpenCodeConfig } from './opencodeCli.mjs';",
     "import { syncAllProviders } from './providerSync.mjs';",
     '',
@@ -826,6 +904,7 @@ async function buildEmbeddedSyncFiles() {
     'export async function runDesktopProviderSync({ force = false, maxProbePerProvider = 12, timeoutMs = 4500 } = {}) {',
     '  if (inFlight) return inFlight;',
     '  inFlight = (async () => {',
+    '    await ensureFccServerRunning({ waitReadyMs: 1500 }).catch(() => null);',
     '    const store = createConfigStore({}, { authBridge: null });',
     '    const res = await syncAllProviders({',
     '      store,',
