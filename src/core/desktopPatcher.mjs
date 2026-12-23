@@ -19,6 +19,8 @@ const SHARED_CORE_MODULES = [
   'presets.mjs',
   'providerClient.mjs',
   'opencodeCli.mjs',
+  'codexPlugin.mjs',
+  'codexAuth.mjs',
   'configStore.mjs',
   'providerSync.mjs',
   'fccAutoStart.mjs',

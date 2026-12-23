@@ -8,6 +8,15 @@ import { fetchRemoteModels, testProviderConnection } from '../core/providerClien
 import { syncAllProviders } from '../core/providerSync.mjs';
 import { installColorPillFont, restoreColorPillFont } from '../core/badgeFont.mjs';
 import {
+  disconnectCodexStandaloneProvider,
+  getStandaloneCodexOAuthAttempt,
+  getStandaloneCodexStatus,
+  importCodexCliSession,
+  startStandaloneCodexOAuth,
+  syncCodexStandaloneProvider,
+} from '../core/codexAuth.mjs';
+import { ensureCodexBridgeRunning, resolveCodexBridgePort } from '../core/codexBridge.mjs';
+import {
   applyDesktopPatch,
   inspectDesktopPatch,
   restoreDesktopPatch,
@@ -1124,4 +1133,98 @@ export async function runAutoSyncWizard(prompt, store) {
     }
   }
   await validateAndOptionallyReload(prompt, store, null);
+}
+
+export async function runCodexConnectorWizard(prompt, store) {
+  printSection('ChatGPT Codex Standalone Connector');
+  const bridgePort = resolveCodexBridgePort();
+  const state = await store.loadState().catch(() => null);
+  const status = await getStandaloneCodexStatus({ storeState: state, bridgePort });
+
+  console.log(
+    `  Standalone Codex  : ${
+      status.connected
+        ? c.green(`Connected (${status.account?.email || 'OAuth'}) · ${status.providerModelCount} model(s)`)
+        : c.dim('Not Connected')
+    }`
+  );
+  console.log(`  Local Bridge      : ${c.cyan(status.bridge.baseURL)}`);
+  if (status.cliSession?.available) {
+    console.log(
+      `  Local Codex CLI   : ${c.green(status.cliSession.email || 'Detected')} (${status.listedLocalModelsCount}/${status.localModelsCount} models cached)`
+    );
+  }
+
+  const options = [];
+  if (status.cliSession?.available) {
+    options.push({
+      label: `Import from local Codex CLI (~/.codex/auth.json) — ${status.cliSession.email || 'ChatGPT'}`,
+      action: 'import-cli',
+    });
+  }
+  options.push(
+    { label: 'Sign in with ChatGPT (Browser OAuth)', action: 'oauth', method: 'browser' },
+    { label: 'Sign in with Codex Device Code (Headless)', action: 'oauth', method: 'device' },
+    { label: 'Sync Codex models into standalone "codex" provider', action: 'sync' }
+  );
+  if (status.connected || status.providerConfigured) {
+    options.push({ label: 'Disconnect ChatGPT Codex standalone provider', action: 'disconnect' });
+  }
+
+  const choice = await prompt.askChoice('Codex Connector Action:', options, { allowCancel: true });
+  if (!choice) return;
+
+  if (choice.action === 'import-cli') {
+    const includeHidden = await prompt.askYesNo('Include hidden Codex preview models too?', false);
+    const imported = await importCodexCliSession();
+    await ensureCodexBridgeRunning({ waitReadyMs: 4000, port: bridgePort }).catch(() => null);
+    const syncRes = await syncCodexStandaloneProvider({
+      store,
+      bridgePort,
+      includeHiddenCodexCache: includeHidden,
+    });
+    printSuccess(
+      `Connected ${imported.email || 'ChatGPT Codex'} as standalone provider "codex" (${syncRes.count} model(s)).`
+    );
+    await validateAndOptionallyReload(prompt, store, syncRes.backup);
+    return;
+  }
+
+  if (choice.action === 'oauth') {
+    const attempt = await startStandaloneCodexOAuth({ method: choice.method });
+    console.log(`\n  Open this URL to sign in: ${c.cyan(attempt.url)}`);
+    if (attempt.userCode) console.log(`  One-time code: ${c.yellow(attempt.userCode)}`);
+    if (attempt.instructions) console.log(`  ${attempt.instructions}`);
+    console.log(c.dim('  Waiting up to 2 minutes for authorization...'));
+    const deadline = Date.now() + 120000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const poll = getStandaloneCodexOAuthAttempt(attempt.attemptID);
+      if (poll.status === 'complete') {
+        await ensureCodexBridgeRunning({ waitReadyMs: 4000, port: bridgePort }).catch(() => null);
+        const syncRes = await syncCodexStandaloneProvider({ store, bridgePort });
+        printSuccess(`Connected! Synced ${syncRes.count} Codex model(s) under standalone provider "codex".`);
+        await validateAndOptionallyReload(prompt, store, syncRes.backup);
+        return;
+      }
+      if (poll.status === 'failed' || poll.status === 'expired') {
+        printError(`Sign-in ${poll.status}: ${poll.message || 'try again.'}`);
+        return;
+      }
+    }
+    printWarn('Timed out waiting for ChatGPT sign-in.');
+    return;
+  }
+
+  if (choice.action === 'disconnect') {
+    const disc = await disconnectCodexStandaloneProvider({ store });
+    printSuccess('Disconnected ChatGPT Codex standalone provider (OpenAI API key untouched).');
+    await validateAndOptionallyReload(prompt, store, disc.backup);
+    return;
+  }
+
+  await ensureCodexBridgeRunning({ waitReadyMs: 4000, port: bridgePort }).catch(() => null);
+  const syncRes = await syncCodexStandaloneProvider({ store, bridgePort });
+  printSuccess(`Synced ${syncRes.count} Codex model(s) under standalone provider "codex".`);
+  await validateAndOptionallyReload(prompt, store, syncRes.backup);
 }

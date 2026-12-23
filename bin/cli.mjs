@@ -19,6 +19,7 @@ import {
   runAddModelToExistingWizard,
   runAddProviderWizard,
   runAutoSyncWizard,
+  runCodexConnectorWizard,
   runDesktopLabelsWizard,
   runRemoveWizard,
   runRestoreBackupWizard,
@@ -132,6 +133,7 @@ async function main() {
         { label: 'Set default model', action: 'default' },
         { label: 'Sync / switch OpenCode Desktop indicators (Icon Pills 🆓 / Bracket Text)', action: 'desktop-labels' },
         { label: 'Manage model visibility (All On / Free Only / Paid Only / All Off)', action: 'visibility' },
+        { label: 'Connect ChatGPT / Codex account & sync Codex models', action: 'codex' },
         { label: 'Sync providers now / configure Auto-Sync (+new / -removed models)', action: 'auto-sync' },
         { label: 'Remove a model or provider', action: 'remove' },
         { label: 'Validate & reload OpenCode', action: 'validate' },
@@ -169,6 +171,9 @@ async function main() {
             break;
           case 'visibility':
             await runVisibilityWizard(prompt, store);
+            break;
+          case 'codex':
+            await runCodexConnectorWizard(prompt, store);
             break;
           case 'auto-sync':
             await runAutoSyncWizard(prompt, store);

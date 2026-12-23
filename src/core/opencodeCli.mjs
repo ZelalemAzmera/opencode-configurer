@@ -361,6 +361,68 @@ export async function setOpenCodeApiKey({ integrationID, key, label = 'API key' 
   return { id: credId, integrationID, label };
 }
 
+export async function importOpenCodeAuthCredentials(credentials) {
+  const payload = JSON.stringify(Array.isArray(credentials) ? credentials : [credentials]);
+  const res = await runOpenCode(['auth', 'import'], {
+    timeoutMs: 20000,
+    stdinText: payload,
+  });
+  if (!res.ok) {
+    throw new Error((res.stderr || res.error || 'opencode auth import failed').trim());
+  }
+  return { ok: true, count: Array.isArray(credentials) ? credentials.length : 1 };
+}
+
+export async function switchOpenCodeAuthCredential(integrationID, credentialID) {
+  const res = await runOpenCode(['auth', 'switch', integrationID, credentialID], {
+    timeoutMs: 20000,
+  });
+  if (!res.ok) {
+    throw new Error((res.stderr || res.error || 'opencode auth switch failed').trim());
+  }
+  return { ok: true, integrationID, credentialID };
+}
+
+export async function removeOpenCodeCredential(integrationID, credentialID) {
+  const res = await runOpenCode(['auth', 'logout', integrationID, credentialID], {
+    timeoutMs: 20000,
+  });
+  if (!res.ok) {
+    throw new Error((res.stderr || res.error || 'opencode auth logout failed').trim());
+  }
+  return { ok: true, integrationID, credentialID };
+}
+
+export async function callOpenCodeApi(method, apiPath, body = null, { timeoutMs = 20000 } = {}) {
+  const args = ['api', String(method || 'GET').toUpperCase(), apiPath];
+  if (body !== null && body !== undefined) {
+    args.push('-d', JSON.stringify(body));
+  }
+  const res = await runOpenCode(args, { timeoutMs });
+  const rawOut = (res.stdout || '').trim();
+  const combined = `${rawOut}\n${res.stderr || ''}\n${res.error || ''}`.trim();
+  const serverOffline = /ECONNREFUSED|not running|no running|connect.*refused|cannot connect/i.test(
+    combined
+  );
+  if (!res.ok) {
+    return {
+      ok: false,
+      data: null,
+      serverOffline,
+      error: (res.stderr || res.error || rawOut || `opencode api ${method} ${apiPath} failed`).trim(),
+    };
+  }
+  if (!rawOut) {
+    return { ok: true, data: null, serverOffline: false, error: null };
+  }
+  try {
+    const parsed = JSON.parse(rawOut);
+    return { ok: true, data: parsed?.data ?? parsed, serverOffline: false, error: null };
+  } catch {
+    return { ok: true, data: rawOut, serverOffline: false, error: null };
+  }
+}
+
 export async function removeOpenCodeAuth(integrationID) {
   const existing = await exportOpenCodeAuth().catch(() => []);
   const matches = existing.filter((c) => c.integrationID === integrationID);
@@ -380,6 +442,9 @@ export function createLiveAuthBridge() {
   return {
     listAuth: exportOpenCodeAuth,
     setApiKey: setOpenCodeApiKey,
+    importAuth: importOpenCodeAuthCredentials,
+    switchAuth: switchOpenCodeAuthCredential,
+    removeCredential: removeOpenCodeCredential,
     removeAuth: removeOpenCodeAuth,
   };
 }

@@ -99,6 +99,47 @@
           </header>
 
           <div class="summary-bar" id="summary-bar"></div>
+          <div class="global-search-bar" id="global-search-bar">
+            <div class="global-search-row">
+              <div class="global-search-input-wrap">
+                <svg class="global-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <circle cx="11" cy="11" r="7"></circle>
+                  <path d="M21 21l-4.35-4.35"></path>
+                </svg>
+                <input
+                  type="search"
+                  id="global-provider-search"
+                  class="global-search-input"
+                  placeholder="Search providers, models, APIs, or labels (e.g. nvidia, gpt-5, thinking, free, vision)..."
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <kbd class="search-kbd" id="global-search-kbd" title="Press / or Ctrl+K to focus">/</kbd>
+                <button
+                  type="button"
+                  id="btn-clear-global-search"
+                  class="search-clear-btn hidden"
+                  title="Clear search and filters (Esc)"
+                  aria-label="Clear search"
+                >
+                  &times;
+                </button>
+              </div>
+              <div class="global-search-meta" id="global-search-meta"></div>
+            </div>
+            <div class="global-search-chips" id="global-search-chips" aria-label="Quick label filters">
+              <span class="search-chips-label">Labels:</span>
+              <button type="button" class="search-chip chip-free" data-search-tag="free">Free</button>
+              <button type="button" class="search-chip chip-paid" data-search-tag="paid">Paid</button>
+              <button type="button" class="search-chip chip-thinking" data-search-tag="thinking">Thinking</button>
+              <button type="button" class="search-chip chip-vision" data-search-tag="vision">Vision</button>
+              <button type="button" class="search-chip chip-image" data-search-tag="image">Image</button>
+              <button type="button" class="search-chip chip-video" data-search-tag="video">Video</button>
+              <button type="button" class="search-chip chip-audio" data-search-tag="audio">Audio</button>
+              <button type="button" class="search-chip chip-code" data-search-tag="code">Code</button>
+              <button type="button" class="search-chip chip-embedding" data-search-tag="embedding">Embedding</button>
+            </div>
+          </div>
           <div id="providers-list" class="providers-list"></div>
           <div id="extra-auth-box" class="extra-auth-box"></div>
         </section>

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
+import { ensureCodexBridgeRunning } from '../src/core/codexBridge.mjs';
 import { ensureFccServerRunning } from '../src/core/fccAutoStart.mjs';
 
-try {
-  await ensureFccServerRunning({ waitReadyMs: 6000 });
-} catch {
-  // Never block OpenCode CLI startup on proxy warmup errors.
-}
+await Promise.allSettled([
+  ensureFccServerRunning({ waitReadyMs: 6000 }),
+  ensureCodexBridgeRunning({ waitReadyMs: 3000 }),
+]);

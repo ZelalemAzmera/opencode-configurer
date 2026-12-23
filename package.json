@@ -5,7 +5,8 @@
   "type": "module",
   "bin": {
     "opencode-configurer": "./bin/cli.mjs",
-    "opencode-configurer-web": "./bin/web.mjs"
+    "opencode-configurer-web": "./bin/web.mjs",
+    "opencode-configurer-codex-bridge": "./bin/codex-bridge.mjs"
   },
   "scripts": {
     "start": "node bin/cli.mjs",

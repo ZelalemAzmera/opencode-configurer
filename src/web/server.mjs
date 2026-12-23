@@ -9,6 +9,17 @@ import {
   restoreColorPillFont,
 } from '../core/badgeFont.mjs';
 import {
+  CODEX_DEFAULT_BRIDGE_HOST,
+  disconnectCodexStandaloneProvider,
+  getStandaloneCodexOAuthAttempt,
+  getStandaloneCodexStatus,
+  importCodexCliSession,
+  startStandaloneCodexOAuth,
+  syncCodexStandaloneProvider,
+} from '../core/codexAuth.mjs';
+import { ensureCodexBridgeRunning, resolveCodexBridgePort } from '../core/codexBridge.mjs';
+import { isTcpPortOpen } from '../core/fccAutoStart.mjs';
+import {
   DesktopPatcherError,
   applyDesktopPatch,
   inspectDesktopPatch,
@@ -106,12 +117,47 @@ export function createWebServer({
   validateConfig = validateOpenCodeConfig,
   reloadConfig = reloadOpenCodeConfig,
   listCatalogModels = listOpenCodeCatalogModels,
+  codexOps = {},
   fetchImpl = globalThis.fetch,
   publicDir = DEFAULT_PUBLIC_DIR,
   autoValidate = true,
   desktopAsarPath = undefined,
   badgeFontOverrides = {},
 } = {}) {
+  const bridgePort = codexOps.bridgePort ?? resolveCodexBridgePort();
+  const ensureBridgeFn =
+    codexOps.ensureBridge ??
+    (autoValidate
+      ? () =>
+          ensureCodexBridgeRunning({
+            waitReadyMs: 4000,
+            port: bridgePort,
+            paths: codexOps.paths,
+          })
+      : async () => ({
+          ok: true,
+          alreadyRunning: true,
+          started: false,
+          ready: true,
+          host: CODEX_DEFAULT_BRIDGE_HOST,
+          port: bridgePort,
+        }));
+  const getCodexStatusFn =
+    codexOps.getStatus ??
+    (async (storeState = null) => {
+      const st = storeState ?? (await store.loadState().catch(() => null));
+      const bridgeRunning =
+        codexOps.bridgeRunning ??
+        (autoValidate
+          ? await isTcpPortOpen(CODEX_DEFAULT_BRIDGE_HOST, bridgePort, 200).catch(() => false)
+          : false);
+      return getStandaloneCodexStatus({
+        storeState: st,
+        paths: codexOps.paths,
+        bridgeRunning,
+        bridgePort,
+      });
+    });
   async function runOptionalValidation(backup) {
     if (!autoValidate) {
       return { checked: false, ok: true, rolledBack: false };
@@ -133,7 +179,7 @@ export function createWebServer({
     };
   }
 
-  async function handleApi(req, res, pathname) {
+  async function handleApi(req, res, pathname, parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1')) {
     const method = req.method ?? 'GET';
 
     if (method === 'GET' && pathname === '/api/state') {
@@ -152,10 +198,12 @@ export function createWebServer({
           desktopFontActive: false,
         })),
       ]);
+      const codexStatus = await getCodexStatusFn(state).catch(() => null);
       sendJson(res, 200, {
         ...state,
         desktopPatch,
         badgeFont,
+        codexStatus,
         presets: PROVIDER_PRESETS,
         backupsCount: backups.length,
       });
@@ -634,6 +682,139 @@ export function createWebServer({
       return;
     }
 
+    if (method === 'GET' && pathname === '/api/codex/status') {
+      const status = await getCodexStatusFn();
+      sendJson(res, 200, { ok: true, status });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/codex/import-cli') {
+      const body = await readJsonBody(req);
+      const importFn = codexOps.importCliSession ?? importCodexCliSession;
+      const imported = await importFn({ paths: codexOps.paths });
+      await ensureBridgeFn().catch(() => null);
+      const syncFn = codexOps.syncProvider ?? syncCodexStandaloneProvider;
+      const syncRes = await syncFn({
+        store,
+        bridgePort,
+        includeHiddenCodexCache: Boolean(body.includeHiddenCodexCache),
+        paths: codexOps.paths,
+        fetchImpl,
+        importCredentialsImpl: codexOps.importCredentialsImpl ?? (autoValidate ? undefined : false),
+      });
+      const validation = await runOptionalValidation(syncRes.backup);
+      if (!validation.ok) {
+        sendJson(res, 422, {
+          error: `OpenCode config validation failed: ${validation.error}`,
+          validation,
+        });
+        return;
+      }
+      await reloadConfig().catch(() => {});
+      const status = await getCodexStatusFn().catch(() => null);
+      sendJson(res, 200, { ok: true, imported, syncRes, status, validation });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/codex/oauth/start') {
+      const body = await readJsonBody(req);
+      const startFn = codexOps.startOAuth ?? startStandaloneCodexOAuth;
+      const oauthMethod =
+        body.method === 'device' || /headless|device/i.test(String(body.methodID || ''))
+          ? 'device'
+          : 'browser';
+      const attempt = await startFn({
+        method: oauthMethod,
+        paths: codexOps.paths,
+        fetchImpl,
+      });
+      sendJson(res, 200, { ok: true, ...attempt });
+      return;
+    }
+
+    const codexPollMatch = pathname.match(/^\/api\/codex\/oauth\/([^/]+)$/);
+    if (method === 'GET' && codexPollMatch) {
+      const attemptId = decodeURIComponent(codexPollMatch[1]);
+      const includeHiddenCodexCache = parsedUrl.searchParams.get('includeHidden') === 'true';
+      const pollFn = codexOps.getOAuthAttempt ?? getStandaloneCodexOAuthAttempt;
+      const pollRes = await pollFn(attemptId);
+      let syncRes = null;
+      let status = null;
+      let validation = null;
+      if (pollRes?.status === 'complete') {
+        await ensureBridgeFn().catch(() => null);
+        const syncFn = codexOps.syncProvider ?? syncCodexStandaloneProvider;
+        syncRes = await syncFn({
+          store,
+          bridgePort,
+          includeHiddenCodexCache,
+          paths: codexOps.paths,
+          fetchImpl,
+        });
+        validation = await runOptionalValidation(syncRes.backup);
+        if (validation.ok) {
+          await reloadConfig().catch(() => {});
+        }
+        status = await getCodexStatusFn().catch(() => null);
+      }
+      sendJson(res, 200, {
+        ok: true,
+        ...pollRes,
+        synced: Boolean(syncRes),
+        syncRes,
+        status,
+        validation,
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/codex/sync-models') {
+      const body = await readJsonBody(req);
+      await ensureBridgeFn().catch(() => null);
+      const syncFn = codexOps.syncProvider ?? syncCodexStandaloneProvider;
+      const syncRes = await syncFn({
+        store,
+        bridgePort,
+        includeHiddenCodexCache: Boolean(body.includeHiddenCodexCache),
+        paths: codexOps.paths,
+        fetchImpl,
+        importCredentialsImpl: codexOps.importCredentialsImpl ?? (autoValidate ? undefined : false),
+      });
+      const validation = await runOptionalValidation(syncRes.backup);
+      if (!validation.ok) {
+        sendJson(res, 422, {
+          error: `OpenCode config validation failed: ${validation.error}`,
+          validation,
+        });
+        return;
+      }
+      await reloadConfig().catch(() => {});
+      const status = await getCodexStatusFn().catch(() => null);
+      sendJson(res, 200, { ok: true, syncRes, status, validation });
+      return;
+    }
+
+    if (
+      (method === 'POST' && pathname === '/api/codex/disconnect') ||
+      (method === 'DELETE' && pathname === '/api/codex/connection')
+    ) {
+      const discFn = codexOps.disconnect ?? disconnectCodexStandaloneProvider;
+      const discRes = await discFn({
+        store,
+        paths: codexOps.paths,
+        removeAuthImpl: codexOps.removeAuthImpl ?? (autoValidate ? undefined : false),
+      });
+      const validation = discRes.removedProvider
+        ? await runOptionalValidation(discRes.backup)
+        : { checked: false, ok: true, rolledBack: false };
+      if (validation.ok && discRes.removedProvider) {
+        await reloadConfig().catch(() => {});
+      }
+      const status = await getCodexStatusFn().catch(() => null);
+      sendJson(res, 200, { ok: true, removedProvider: discRes.removedProvider, status, validation });
+      return;
+    }
+
     if (method === 'GET' && pathname === '/api/backups') {
       const backups = await store.listBackups();
       sendJson(res, 200, { backups });
@@ -656,7 +837,7 @@ export function createWebServer({
     try {
       const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
       if (parsedUrl.pathname.startsWith('/api/')) {
-        await handleApi(req, res, parsedUrl.pathname);
+        await handleApi(req, res, parsedUrl.pathname, parsedUrl);
         return;
       }
       await serveStaticFile(res, publicDir, parsedUrl.pathname);

@@ -13,8 +13,9 @@ A zero-dependency cross-platform (**Linux**, **macOS**, **Windows**) Web UI & Te
   - Safely reads and writes both **V2** (`opencode.json`) and **V1** (`opencode.jsonc` with comments/trailing commas).
   - Enriches every model entry with native `capabilities.input/output`, `modalities`, `attachment`, `reasoning`, `tool_call`, `limit`, and `cost`.
   - Automatic schema validation via `opencode debug config` with instant rollback on validation failure and automatic timestamped backups in `.configurer-backups/`.
-- **Clean Auth Integration**
+- **Clean Auth & Standalone ChatGPT Codex Connector**
   - Stores API keys properly as native OpenCode API credentials (`auth.json` + OpenCode live auth DB), as `{env:VAR_NAME}` environment references, or keyless for local endpoints (Ollama / LM Studio).
+  - Includes a built-in **ChatGPT Codex Standalone Connector** supporting 1-click import from Codex CLI (`~/.codex/auth.json` + `~/.codex/models_cache.json`) plus native Browser OAuth and Device Code flows. Exposes ChatGPT Codex as its **own separate provider (`codex` / `ChatGPT Codex`)** via a local OpenAI-compatible bridge (`http://127.0.0.1:8083/v1`), keeping any existing OpenAI API key configuration completely separate and untouched.
 - **Smart Free/Paid & Model Nature Detection**
   - Automatically detects pricing tier (**Free** / **Paid**) from `/models` pricing metadata, model suffixes (`:free`, `(free)`), host heuristics, and non-destructive billing-lock probing.
   - Classifies model capabilities into badges: `thinking`, `vision`, `image`, `video`, `audio`, `embedding`, and `code`.
@@ -140,7 +141,8 @@ When **Auto-Sync** is enabled (ON by default):
 │   └── OpenCodeUIBadges.ttf       # Custom COLR/CPAL color-pill OpenType badge font
 ├── bin/
 │   ├── cli.mjs                    # Terminal CLI entrypoint (`opencode-configurer`)
-│   ├── ensure-fcc.mjs             # Fast CLI-shim helper for FCC auto-start
+│   ├── codex-bridge.mjs           # Standalone ChatGPT Codex local `/v1` bridge daemon
+│   ├── ensure-fcc.mjs             # Fast CLI-shim helper for FCC & Codex Bridge auto-start
 │   └── web.mjs                    # Local Web server & Auto-Sync daemon (`opencode-configurer-web`)
 ├── scripts/
 │   ├── build_badge_font.py        # Reproducible OpenCodeUIBadges.ttf generator
@@ -152,6 +154,9 @@ When **Auto-Sync** is enabled (ON by default):
 │   │   └── wizards.mjs            # Interactive provider, auth, sync & backup wizards
 │   ├── core/
 │   │   ├── badgeFont.mjs          # Cross-platform font install & Rune SQLite appearance sync
+│   │   ├── codexAuth.mjs          # Standalone ChatGPT Codex OAuth, CLI import & token refresh
+│   │   ├── codexBridge.mjs        # Local OpenAI `/v1` <-> ChatGPT Codex Responses API bridge
+│   │   ├── codexPlugin.mjs        # Self-contained OpenCode server plugin for native OAuth & Accounts UI
 │   │   ├── configStore.mjs        # V1/V2 config & auth store, catalog dedup, rules & backups
 │   │   ├── desktopPatcher.mjs     # Rune detector + reversible Electron ASAR patcher
 │   │   ├── fccAutoStart.mjs       # Cross-platform FCC auto-start, shims & OS login autostart

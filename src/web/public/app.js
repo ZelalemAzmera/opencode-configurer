@@ -8,9 +8,13 @@ const state = {
   fetchedTierFilter: 'all',
   formModels: [],
   formModelsFilter: '',
+  globalSearch: '',
+  globalSearchTags: [],
   providerFilters: {},
   providerTierFilters: {},
   collapsedProviders: {},
+  codexPollTimer: null,
+  codexIncludeHidden: false,
 };
 
 const SVG_ICONS = {
@@ -161,8 +165,275 @@ function openModal(title, htmlContent) {
 }
 
 function closeModal() {
+  if (state.codexPollTimer) {
+    clearInterval(state.codexPollTimer);
+    state.codexPollTimer = null;
+  }
   $('modal-backdrop').classList.add('hidden');
   $('modal-body').innerHTML = '';
+}
+
+function stopCodexPolling() {
+  if (state.codexPollTimer) {
+    clearInterval(state.codexPollTimer);
+    state.codexPollTimer = null;
+  }
+}
+
+function renderCodexModalContent(codex) {
+  const cli = codex?.cliSession ?? {};
+  const connected = Boolean(codex?.connected);
+  const acc = codex?.account ?? null;
+  const bridge = codex?.bridge ?? { running: false, baseURL: 'http://127.0.0.1:8083/v1' };
+
+  const connectedHtml = connected
+    ? `
+      <div class="codex-account-row">
+        <div>
+          <div class="codex-acc-title">
+            <span>${escapeHtml(acc?.email || 'ChatGPT Codex Account')}</span>
+            <span class="badge badge-green">Connected</span>
+            <span class="badge badge-blue">codex</span>
+            ${
+              bridge.running
+                ? '<span class="badge badge-green">Bridge Active</span>'
+                : '<span class="badge badge-amber">Bridge Ready</span>'
+            }
+          </div>
+          <div class="hint">
+            ${escapeHtml(acc?.source || 'oauth')}${acc?.planType ? ` · ${escapeHtml(acc.planType)} plan` : ''} · <code>${escapeHtml(bridge.baseURL)}</code> · ${codex?.providerModelCount ?? 0} model(s)
+          </div>
+        </div>
+        <div class="btn-group">
+          <button type="button" id="btn-codex-disconnect" class="btn btn-sm btn-danger">Disconnect</button>
+        </div>
+      </div>
+    `
+    : '<div class="hint">ChatGPT Codex is not connected yet. Your existing OpenAI API key configuration stays untouched.</div>';
+
+  const cliImportHtml = cli.available
+    ? `
+      <div class="codex-section codex-import-box">
+        <div class="row-between">
+          <div>
+            <strong>Local Codex CLI Session Detected</strong>
+            <div class="hint">
+              ${escapeHtml(cli.email || 'ChatGPT account')}
+              ${cli.planType ? ` · ${escapeHtml(cli.planType)} plan` : ''}
+              ${codex?.localModelsCount ? ` · ${codex.listedLocalModelsCount}/${codex.localModelsCount} Codex models cached` : ''}
+            </div>
+          </div>
+          <button type="button" id="btn-codex-import-cli" class="btn btn-primary btn-sm">
+            <span class="btn-label">Import &amp; Connect Codex CLI</span>
+          </button>
+        </div>
+      </div>
+    `
+    : '';
+
+  return `
+    <div class="form-stack">
+      <div class="codex-section">
+        <div class="row-between" style="margin-bottom: 8px">
+          <strong>Standalone ChatGPT Codex Provider (<code>codex</code>)</strong>
+          <span class="badge ${connected ? 'badge-green' : 'badge-amber'}">${
+            connected
+              ? `Connected (${escapeHtml(acc?.email || 'OAuth')})`
+              : 'Not Connected'
+          }</span>
+        </div>
+        <div class="hint" style="margin-bottom: 10px">
+          Appears as its own <strong>ChatGPT Codex</strong> provider in OpenCode Desktop and Configurer alongside all other providers. Never modifies your separate OpenAI API key setup.
+        </div>
+        <div class="codex-accounts-list">${connectedHtml}</div>
+      </div>
+
+      ${cliImportHtml}
+
+      <div class="codex-section">
+        <strong style="display: block; margin-bottom: 6px">Sign in with ChatGPT / Codex OAuth</strong>
+        <div class="hint" style="margin-bottom: 10px">
+          Authenticates directly with your ChatGPT account and syncs your free Codex models into the standalone <code>codex</code> provider.
+        </div>
+        <div class="btn-group">
+          <button type="button" class="btn btn-sm btn-primary" data-codex-oauth="browser">
+            <span class="btn-label">Sign in with ChatGPT (Browser)</span>
+          </button>
+          <button type="button" class="btn btn-sm" data-codex-oauth="device">
+            <span class="btn-label">Device Code (Headless)</span>
+          </button>
+        </div>
+        <div id="codex-oauth-status" class="codex-oauth-box hidden"></div>
+      </div>
+
+      <div class="codex-section">
+        <label class="checkbox-row switch-row" style="margin-bottom: 8px">
+          <input id="codex-include-hidden" type="checkbox" ${state.codexIncludeHidden ? 'checked' : ''} />
+          <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+          <span>Also include hidden Codex preview models (e.g. gpt-reserve, gpt-5.6-terra, codex-auto-review)</span>
+        </label>
+        <div class="row-between">
+          <span class="hint">Syncs your Codex catalog into the standalone <strong>ChatGPT Codex</strong> provider.</span>
+          <button type="button" id="btn-codex-sync-models" class="btn btn-sm">
+            <span class="btn-label">Sync Codex Models</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+async function openCodexConnectorModal() {
+  openModal('ChatGPT Codex Standalone Connector', '<div class="hint">Loading ChatGPT Codex status...</div>');
+  try {
+    const res = await api('/api/codex/status');
+    const codex = res.status;
+    if (state.app) state.app.codexStatus = codex;
+    $('modal-body').innerHTML = renderCodexModalContent(codex);
+    wireCodexModalEvents();
+  } catch (err) {
+    $('modal-body').innerHTML = `<div class="result-banner err">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function wireCodexModalEvents() {
+  const body = $('modal-body');
+  if (!body) return;
+
+  const hiddenChk = $('codex-include-hidden');
+  if (hiddenChk) {
+    hiddenChk.addEventListener('change', () => {
+      state.codexIncludeHidden = Boolean(hiddenChk.checked);
+    });
+  }
+
+  const refreshModal = async () => {
+    await refreshState();
+    const fresh = state.app?.codexStatus ?? (await api('/api/codex/status')).status;
+    if (!$('modal-backdrop').classList.contains('hidden')) {
+      $('modal-body').innerHTML = renderCodexModalContent(fresh);
+      wireCodexModalEvents();
+    }
+  };
+
+  const importBtn = $('btn-codex-import-cli');
+  if (importBtn) {
+    importBtn.addEventListener('click', async () => {
+      setButtonBusy(importBtn, true, 'Connecting...');
+      try {
+        const res = await api('/api/codex/import-cli', {
+          method: 'POST',
+          body: JSON.stringify({ includeHiddenCodexCache: state.codexIncludeHidden }),
+        });
+        toast(
+          `Connected ChatGPT Codex (${res.imported?.email || 'OAuth'}) as standalone provider with ${res.syncRes?.count ?? 0} model(s).`
+        );
+        await refreshModal();
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        setButtonBusy(importBtn, false, '', 'Import & Connect Codex CLI');
+      }
+    });
+  }
+
+  const syncBtn = $('btn-codex-sync-models');
+  if (syncBtn) {
+    syncBtn.addEventListener('click', async () => {
+      setButtonBusy(syncBtn, true, 'Syncing...');
+      try {
+        const res = await api('/api/codex/sync-models', {
+          method: 'POST',
+          body: JSON.stringify({ includeHiddenCodexCache: state.codexIncludeHidden }),
+        });
+        toast(`Synced ${res.syncRes?.count ?? 0} ChatGPT Codex model(s).`);
+        await refreshModal();
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        setButtonBusy(syncBtn, false, '', 'Sync Codex Models');
+      }
+    });
+  }
+
+  const disconnectBtn = $('btn-codex-disconnect');
+  if (disconnectBtn) {
+    disconnectBtn.addEventListener('click', async () => {
+      if (!confirm('Disconnect ChatGPT Codex and remove the standalone codex provider? (Your OpenAI API key stays untouched.)')) return;
+      disconnectBtn.disabled = true;
+      try {
+        await api('/api/codex/disconnect', { method: 'POST' });
+        toast('Disconnected ChatGPT Codex standalone provider.');
+        await refreshModal();
+      } catch (err) {
+        toast(err.message, 'err');
+        disconnectBtn.disabled = false;
+      }
+    });
+  }
+
+  body.querySelectorAll('[data-codex-oauth]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const oauthMethod = btn.dataset.codexOauth || 'browser';
+      const origLabel = btn.querySelector('.btn-label')?.textContent ?? btn.textContent;
+      stopCodexPolling();
+      setButtonBusy(btn, true, 'Starting...');
+      const box = $('codex-oauth-status');
+      try {
+        const attempt = await api('/api/codex/oauth/start', {
+          method: 'POST',
+          body: JSON.stringify({ method: oauthMethod }),
+        });
+        if (attempt.url) {
+          window.open(attempt.url, '_blank', 'noopener');
+        }
+        box.classList.remove('hidden');
+        box.innerHTML = `
+          <div><strong>Waiting for ChatGPT sign-in...</strong></div>
+          <div class="hint">${escapeHtml(attempt.instructions || 'Complete authorization in the opened browser tab.')}</div>
+          ${
+            attempt.userCode
+              ? `<div style="margin-top:8px">One-time code: <code style="font-size:15px;padding:3px 8px">${escapeHtml(attempt.userCode)}</code></div>`
+              : ''
+          }
+          ${
+            attempt.url
+              ? `<div style="margin-top:8px"><a class="btn btn-sm btn-primary" href="${escapeHtml(attempt.url)}" target="_blank" rel="noopener">Open Sign-In Page</a></div>`
+              : ''
+          }
+          <div id="codex-poll-state" class="hint" style="margin-top:6px">Checking authorization status...</div>
+        `;
+        state.codexPollTimer = setInterval(async () => {
+          try {
+            const poll = await api(
+              `/api/codex/oauth/${encodeURIComponent(attempt.attemptID)}?includeHidden=${state.codexIncludeHidden ? 'true' : 'false'}`
+            );
+            const stateEl = $('codex-poll-state');
+            if (poll.status === 'complete') {
+              stopCodexPolling();
+              toast('ChatGPT Codex connected & standalone provider synced!');
+              await refreshModal();
+            } else if (poll.status === 'failed' || poll.status === 'expired') {
+              stopCodexPolling();
+              if (stateEl) {
+                stateEl.textContent = `OAuth ${poll.status}: ${poll.message || 'Please try again.'}`;
+              }
+            }
+          } catch {
+            // Keep polling until expiry or modal close.
+          }
+        }, 1800);
+      } catch (err) {
+        if (box) {
+          box.classList.remove('hidden');
+          box.innerHTML = `<div class="hint" style="color:#fecaca">${escapeHtml(err.message)}</div>`;
+        }
+        toast(err.message, 'err');
+      } finally {
+        setButtonBusy(btn, false, '', origLabel);
+      }
+    });
+  });
 }
 
 function formatProviderRuleLabel(rule) {
@@ -262,20 +533,131 @@ function renderSummaryBar(data) {
   `;
 }
 
-function renderProviderModelsRows(p, defaultModel, filterText = '', tierFilter = 'all') {
+function buildProviderSearchHaystack(p, codexStatus) {
+  const isCodex = p.id === 'codex';
+  const codexAcc = isCodex ? codexStatus?.account : null;
+  const parts = [
+    p.name || '',
+    p.id || '',
+    p.baseURL || '',
+    p.apiFormat || 'openai',
+    p.authSource || '',
+    p.sourceFile || '',
+    p.apiFormat === 'anthropic' ? 'anthropic claude messages' : 'openai compatible',
+  ];
+  if (isCodex) {
+    parts.push('chatgpt codex oauth native bridge', codexAcc?.email || '');
+  }
+  return parts.join(' ').toLowerCase();
+}
+
+function buildModelSearchHaystack(m) {
+  const natures = Array.isArray(m.natures) ? m.natures : [];
+  const synonyms = [];
+  if (natures.includes('thinking')) synonyms.push('reasoning cot r1');
+  if (natures.includes('code')) synonyms.push('coding coder');
+  if (natures.includes('embedding')) synonyms.push('embed vector');
+  if (natures.includes('vision')) synonyms.push('multimodal image-input');
+  return [
+    m.displayName || '',
+    m.name || '',
+    m.alias || '',
+    m.modelID || '',
+    m.pricingTier || '',
+    m.priceSummary || '',
+    ...natures,
+    ...synonyms,
+    m.disabled ? 'hidden disabled off' : 'active enabled on',
+    m.tools ? 'tools function-calling' : '',
+  ]
+    .join(' ')
+    .toLowerCase();
+}
+
+function getGlobalSearchTokens() {
+  const textTokens = String(state.globalSearch || '')
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  const combined = [...textTokens];
+  for (const tag of state.globalSearchTags || []) {
+    const clean = String(tag || '').trim().toLowerCase();
+    if (clean && !combined.includes(clean)) combined.push(clean);
+  }
+  return combined;
+}
+
+function getNonProviderSearchTokens(p, codexStatus, tokens) {
+  if (!tokens || tokens.length === 0) return [];
+  const pHay = buildProviderSearchHaystack(p, codexStatus);
+  return tokens.filter((tok) => !pHay.includes(tok));
+}
+
+function getFilteredProviderModels(p, filterText = '', tierFilter = 'all', extraTerms = []) {
+  const allModels = Object.values(p.models);
+  const term = filterText.trim().toLowerCase();
+  const termParts = term ? term.split(/\s+/).filter(Boolean) : [];
+  const requiredTokens = [...termParts, ...(extraTerms || [])];
+
+  return allModels.filter((m) => {
+    if (tierFilter === 'free' && m.pricingTier !== 'free') return false;
+    if (tierFilter === 'paid' && m.pricingTier !== 'paid') return false;
+    if (requiredTokens.length === 0) return true;
+    const hay = buildModelSearchHaystack(m);
+    return requiredTokens.every((part) => hay.includes(part));
+  });
+}
+
+function updateGlobalSearchControls(totalProviders, matchedProviders, totalModels, matchedModels) {
+  const searchInput = $('global-provider-search');
+  if (searchInput && searchInput.value !== state.globalSearch) {
+    searchInput.value = state.globalSearch;
+  }
+  const hasActive = getGlobalSearchTokens().length > 0;
+  const clearBtn = $('btn-clear-global-search');
+  const kbd = $('global-search-kbd');
+  if (clearBtn) clearBtn.classList.toggle('hidden', !hasActive);
+  if (kbd) kbd.classList.toggle('hidden', hasActive);
+
+  const meta = $('global-search-meta');
+  if (meta) {
+    meta.innerHTML = hasActive
+      ? `<span><strong>${matchedProviders}</strong>/${totalProviders} provider(s) &middot; <strong>${matchedModels}</strong> model(s)</span>`
+      : `<span><strong>${totalProviders}</strong> provider(s) &middot; <strong>${totalModels}</strong> model(s)</span>`;
+  }
+
+  document.querySelectorAll('#global-search-chips [data-search-tag]').forEach((chip) => {
+    const tag = chip.dataset.searchTag;
+    chip.classList.toggle('active', (state.globalSearchTags || []).includes(tag));
+  });
+}
+
+function clearGlobalSearch() {
+  state.globalSearch = '';
+  state.globalSearchTags = [];
+  const input = $('global-provider-search');
+  if (input) input.value = '';
+  if (state.app) renderProvidersView(state.app);
+}
+
+function toggleGlobalSearchTag(tag) {
+  const clean = String(tag || '').trim().toLowerCase();
+  if (!clean) return;
+  const next = new Set(state.globalSearchTags || []);
+  if (next.has(clean)) next.delete(clean);
+  else next.add(clean);
+  state.globalSearchTags = Array.from(next);
+  if (state.app) renderProvidersView(state.app);
+}
+
+function renderProviderModelsRows(p, defaultModel, filterText = '', tierFilter = 'all', extraTerms = []) {
   const allModels = Object.values(p.models);
   if (allModels.length === 0) {
     return `<div class="model-row"><span class="hint">No models configured for this provider yet.</span></div>`;
   }
 
-  const term = filterText.trim().toLowerCase();
-  const filtered = allModels.filter((m) => {
-    if (tierFilter === 'free' && m.pricingTier !== 'free') return false;
-    if (tierFilter === 'paid' && m.pricingTier !== 'paid') return false;
-    if (!term) return true;
-    const hay = `${m.name} ${m.alias} ${m.modelID} ${m.pricingTier || ''} ${(m.natures || []).join(' ')}`.toLowerCase();
-    return term.split(/\s+/).every((part) => hay.includes(part));
-  });
+  const filtered = getFilteredProviderModels(p, filterText, tierFilter, extraTerms);
 
   if (filtered.length === 0) {
     return `<div class="model-row"><span class="hint">No models match current filters.</span></div>`;
@@ -328,21 +710,127 @@ function renderProviderModelsRows(p, defaultModel, filterText = '', tierFilter =
     .join('');
 }
 
+function renderDefaultCodexCard(codex) {
+  const cli = codex?.cliSession ?? {};
+  const bridge = codex?.bridge ?? { running: false, baseURL: 'http://127.0.0.1:8083/v1' };
+  const statusBadge = cli.available
+    ? `<span class="badge badge-green">Codex CLI Ready · ${escapeHtml(cli.email || 'ChatGPT')}</span>`
+    : `<span class="badge badge-amber">Not Connected</span>`;
+
+  return `
+    <article class="provider-card provider-card--codex" style="--stagger: 0">
+      <div class="provider-head">
+        <div>
+          <div class="provider-title-row">
+            <span class="provider-name">ChatGPT Codex</span>
+            <span class="badge badge-blue">codex</span>
+            <span class="badge badge-purple">Native OAuth</span>
+            ${statusBadge}
+          </div>
+          <div class="provider-meta">
+            <span>Bridge URL: <code>${escapeHtml(bridge.baseURL)}</code></span>
+            ${
+              cli.available && codex?.localModelsCount
+                ? `<span>${codex.listedLocalModelsCount}/${codex.localModelsCount} local Codex models detected</span>`
+                : ''
+            }
+          </div>
+        </div>
+        <div class="btn-group">
+          ${
+            cli.available
+              ? `<button class="btn btn-sm btn-primary" data-act="codex-quick-import"><span class="btn-label">Connect Codex CLI</span></button>`
+              : ''
+          }
+          <button class="btn btn-sm btn-codex" data-act="open-codex"><span class="btn-label">${cli.available ? 'OAuth Options' : 'Sign in with ChatGPT'}</span></button>
+        </div>
+      </div>
+      <div class="codex-empty-body">
+        <span class="hint">Connect your ChatGPT account to show your free Codex models here and in OpenCode Desktop — separate from your OpenAI API key.</span>
+      </div>
+    </article>
+  `;
+}
+
 function renderProvidersView(data) {
   renderSummaryBar(data);
-  const providers = Object.values(data.providers);
+  const rawProviders = Object.values(data.providers);
+  const codexProvider = rawProviders.find((p) => p.id === 'codex') ?? null;
+  const otherProviders = rawProviders.filter((p) => p.id !== 'codex');
+  const providers = codexProvider ? [codexProvider, ...otherProviders] : otherProviders;
+  const hasCodexCard = Boolean(codexProvider);
 
-  if (providers.length === 0) {
+  const searchTokens = getGlobalSearchTokens();
+  const hasActiveSearch = searchTokens.length > 0;
+  const defaultCodexHaystack = `chatgpt codex oauth bridge cli native free ${data.codexStatus?.cliSession?.email || ''}`.toLowerCase();
+  const showDefaultCodex =
+    !hasCodexCard && (!hasActiveSearch || searchTokens.every((tok) => defaultCodexHaystack.includes(tok)));
+  const defaultCodexHtml = showDefaultCodex ? renderDefaultCodexCard(data.codexStatus) : '';
+
+  const totalModelsCount = providers.reduce((sum, p) => sum + Object.keys(p.models || {}).length, 0);
+  const visibleEntries = [];
+  let matchedModelsCount = 0;
+
+  for (const p of providers) {
+    const models = Object.values(p.models);
+    if (!hasActiveSearch) {
+      visibleEntries.push({ provider: p, extraTerms: [], modelMatchesCount: models.length });
+      matchedModelsCount += models.length;
+      continue;
+    }
+
+    const nonProvTokens = getNonProviderSearchTokens(p, data.codexStatus, searchTokens);
+    if (nonProvTokens.length === 0) {
+      const matched = getFilteredProviderModels(
+        p,
+        state.providerFilters[p.id] ?? '',
+        state.providerTierFilters[p.id] ?? 'all',
+        []
+      );
+      visibleEntries.push({ provider: p, extraTerms: [], modelMatchesCount: matched.length });
+      matchedModelsCount += matched.length;
+    } else {
+      const modelMatches = getFilteredProviderModels(p, '', 'all', nonProvTokens);
+      if (modelMatches.length > 0) {
+        visibleEntries.push({ provider: p, extraTerms: nonProvTokens, modelMatchesCount: modelMatches.length });
+        matchedModelsCount += modelMatches.length;
+      }
+    }
+  }
+
+  updateGlobalSearchControls(providers.length, visibleEntries.length, totalModelsCount, matchedModelsCount);
+
+  if (providers.length === 0 && !showDefaultCodex) {
     $('providers-list').innerHTML = `
-      <div class="panel">
-        <p class="hint">No custom providers configured yet. Click <strong>Add External Provider</strong> to add one.</p>
+      <div class="panel empty-search-panel">
+        <h3>${hasActiveSearch ? 'No matching providers or models' : 'No custom API providers configured yet'}</h3>
+        <p>${
+          hasActiveSearch
+            ? `No providers matched "${escapeHtml(searchTokens.join(' '))}". Try clearing filters or searching another provider, model, or label.`
+            : 'Click <strong>Add External Provider</strong> to add one.'
+        }</p>
+        ${hasActiveSearch ? `<button type="button" class="btn btn-sm btn-primary" id="btn-reset-empty-search">Clear Search &amp; Filters</button>` : ''}
+      </div>
+    `;
+  } else if (visibleEntries.length === 0 && !showDefaultCodex) {
+    $('providers-list').innerHTML = `
+      <div class="panel empty-search-panel">
+        <h3>No matching providers or models</h3>
+        <p>Nothing matched <code>${escapeHtml(searchTokens.join(' + '))}</code> across your ${providers.length} provider(s).</p>
+        <button type="button" class="btn btn-sm btn-primary" id="btn-reset-empty-search">Clear Search &amp; Filters</button>
       </div>
     `;
   } else {
-    $('providers-list').innerHTML = providers
-      .map((p, idx) => {
-        const authBadge =
-          p.authSource === 'none'
+    const providerCardsHtml = visibleEntries
+      .map(({ provider: p, extraTerms, modelMatchesCount }, idx) => {
+        const isCodex = p.id === 'codex';
+        const codexAcc = data.codexStatus?.account;
+        const codexBridge = data.codexStatus?.bridge;
+        const authBadge = isCodex
+          ? data.codexStatus?.connected
+            ? `<span class="badge badge-green">OAuth · ${escapeHtml(codexAcc?.email || 'Connected')}</span>`
+            : `<span class="badge badge-amber">OAuth Not Connected</span>`
+          : p.authSource === 'none'
             ? `<span class="badge badge-amber">no auth</span>`
             : `<span class="badge badge-green">${escapeHtml(p.authSource)} · ${escapeHtml(p.maskedKey)}</span>`;
 
@@ -350,7 +838,8 @@ function renderProvidersView(data) {
         const activeCount = models.filter((m) => !m.disabled).length;
         const freeCount = models.filter((m) => m.pricingTier === 'free').length;
         const paidCount = models.filter((m) => m.pricingTier === 'paid').length;
-        const isCollapsed = Boolean(state.collapsedProviders[p.id]);
+        const autoExpandForModelMatch = hasActiveSearch && extraTerms.length > 0;
+        const isCollapsed = autoExpandForModelMatch ? false : Boolean(state.collapsedProviders[p.id]);
         const filterVal = state.providerFilters[p.id] ?? '';
         const tierFilter = state.providerTierFilters[p.id] ?? 'all';
         const defaultEntry = models.find((m) => data.defaultModel === `${p.id}/${m.alias}`);
@@ -374,18 +863,23 @@ function renderProvidersView(data) {
           (paidCount > 0 || (pRule?.paid === 'show' && pRule?.free === 'hide'));
         const isAllOffActive =
           activeCount === 0 && models.length > 0 && !isFreeOnlyActive && !isPaidOnlyActive;
-        const modelsHtml = renderProviderModelsRows(p, data.defaultModel, filterVal, tierFilter);
+        const modelsHtml = renderProviderModelsRows(p, data.defaultModel, filterVal, tierFilter, extraTerms);
 
         return `
-          <article class="provider-card" style="--stagger: ${idx}">
+          <article class="provider-card${isCodex ? ' provider-card--codex' : ''}" style="--stagger: ${idx + (hasCodexCard ? 0 : 1)}">
             <div class="provider-head">
               <div>
                 <div class="provider-title-row">
                   <span class="provider-name">${escapeHtml(p.name)}</span>
                   <span class="badge badge-blue">${escapeHtml(p.id)}</span>
                   ${p.apiFormat === 'anthropic' ? `<span class="badge badge-purple">anthropic</span>` : ''}
-                  <span class="badge">${escapeHtml(p.sourceFile)}</span>
+                  ${isCodex ? `<span class="badge badge-purple">Native OAuth</span>` : `<span class="badge">${escapeHtml(p.sourceFile)}</span>`}
                   ${authBadge}
+                  ${
+                    isCodex && data.codexStatus?.connected
+                      ? `<span class="badge ${codexBridge?.running ? 'badge-green' : 'badge-amber'}">${codexBridge?.running ? 'Bridge Active' : 'Bridge Ready'}</span>`
+                      : ''
+                  }
                   ${ruleLabel ? `<span class="badge badge-purple" title="Enforced automatically on newly synced models in OpenCode Desktop">${escapeHtml(ruleLabel)}</span>` : ''}
                   ${
                     defaultEntry
@@ -398,14 +892,25 @@ function renderProvidersView(data) {
                 </div>
               </div>
               <div class="btn-group">
-                <button class="btn btn-sm btn-primary" data-act="fetch-add-all" data-tier="all" data-pid="${escapeHtml(p.id)}"><span class="btn-label">Fetch &amp; Add All</span></button>
-                <button class="btn btn-sm btn-tint-free" data-act="fetch-add-all" data-tier="free" data-pid="${escapeHtml(p.id)}"><span class="btn-label">+ Free Only</span></button>
-                <button class="btn btn-sm btn-tint-paid" data-act="fetch-add-all" data-tier="paid" data-pid="${escapeHtml(p.id)}"><span class="btn-label">+ Paid Only</span></button>
-                <button class="btn btn-sm" data-act="refresh-meta" data-pid="${escapeHtml(p.id)}" title="Detect Free/Paid & model types from /models"><span class="btn-label">Detect Tags</span></button>
-                <button class="btn btn-sm" data-act="add-model" data-pid="${escapeHtml(p.id)}">+ Add Model</button>
-                <button class="btn btn-sm" data-act="test-provider" data-pid="${escapeHtml(p.id)}"><span class="btn-label">Test</span></button>
-                <button class="btn btn-sm" data-act="edit-auth" data-pid="${escapeHtml(p.id)}">Auth</button>
-                <button class="btn btn-sm btn-danger" data-act="del-provider" data-pid="${escapeHtml(p.id)}">Delete</button>
+                ${
+                  isCodex
+                    ? `
+                      <button class="btn btn-sm btn-primary" data-act="codex-quick-sync" title="Sync Codex models & OpenCode Desktop OAuth integration"><span class="btn-label">Sync Models</span></button>
+                      <button class="btn btn-sm" data-act="test-provider" data-pid="codex"><span class="btn-label">Test</span></button>
+                      <button class="btn btn-sm btn-codex" data-act="open-codex">Codex Account</button>
+                      <button class="btn btn-sm btn-danger" data-act="codex-quick-disconnect">Disconnect</button>
+                    `
+                    : `
+                      <button class="btn btn-sm btn-primary" data-act="fetch-add-all" data-tier="all" data-pid="${escapeHtml(p.id)}"><span class="btn-label">Fetch &amp; Add All</span></button>
+                      <button class="btn btn-sm btn-tint-free" data-act="fetch-add-all" data-tier="free" data-pid="${escapeHtml(p.id)}"><span class="btn-label">+ Free Only</span></button>
+                      <button class="btn btn-sm btn-tint-paid" data-act="fetch-add-all" data-tier="paid" data-pid="${escapeHtml(p.id)}"><span class="btn-label">+ Paid Only</span></button>
+                      <button class="btn btn-sm" data-act="refresh-meta" data-pid="${escapeHtml(p.id)}" title="Detect Free/Paid & model types from /models"><span class="btn-label">Detect Tags</span></button>
+                      <button class="btn btn-sm" data-act="add-model" data-pid="${escapeHtml(p.id)}">+ Add Model</button>
+                      <button class="btn btn-sm" data-act="test-provider" data-pid="${escapeHtml(p.id)}"><span class="btn-label">Test</span></button>
+                      <button class="btn btn-sm" data-act="edit-auth" data-pid="${escapeHtml(p.id)}">Auth</button>
+                      <button class="btn btn-sm btn-danger" data-act="del-provider" data-pid="${escapeHtml(p.id)}">Delete</button>
+                    `
+                }
               </div>
             </div>
             ${
@@ -414,6 +919,11 @@ function renderProvidersView(data) {
                   <div class="provider-models-bar">
                     <div class="btn-group" style="align-items: center; flex: 1">
                       <span class="badge">${activeCount}/${models.length} active</span>
+                      ${
+                        hasActiveSearch && extraTerms.length > 0
+                          ? `<span class="badge search-match-pill">${modelMatchesCount} match${modelMatchesCount === 1 ? '' : 'es'}</span>`
+                          : ''
+                      }
                       <div class="tier-tabs">
                         <button type="button" class="tier-tab ${tierFilter === 'all' ? 'active' : ''}" data-act="set-provider-tier" data-pid="${escapeHtml(p.id)}" data-tier="all">All (${models.length})</button>
                         <button type="button" class="tier-tab ${tierFilter === 'free' ? 'active' : ''}" data-act="set-provider-tier" data-pid="${escapeHtml(p.id)}" data-tier="free">Free (${freeCount})</button>
@@ -445,6 +955,7 @@ function renderProvidersView(data) {
         `;
       })
       .join('');
+    $('providers-list').innerHTML = `${defaultCodexHtml}${providerCardsHtml}`;
   }
 
   $('extra-auth-box').innerHTML =
@@ -1322,6 +1833,51 @@ function setupEvents() {
     renderFormModels();
   });
 
+  $('global-provider-search').addEventListener('input', (e) => {
+    state.globalSearch = e.target.value;
+    if (state.app) renderProvidersView(state.app);
+  });
+
+  $('global-provider-search').addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && (state.globalSearch || state.globalSearchTags.length > 0)) {
+      e.preventDefault();
+      clearGlobalSearch();
+    }
+  });
+
+  $('btn-clear-global-search').addEventListener('click', () => {
+    clearGlobalSearch();
+    $('global-provider-search').focus();
+  });
+
+  $('global-search-chips').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-search-tag]');
+    if (!chip) return;
+    toggleGlobalSearchTag(chip.dataset.searchTag);
+  });
+
+  document.addEventListener('keydown', (e) => {
+    const activeTag = document.activeElement?.tagName;
+    const isTypingTarget =
+      activeTag === 'INPUT' ||
+      activeTag === 'TEXTAREA' ||
+      activeTag === 'SELECT' ||
+      document.activeElement?.isContentEditable;
+    const isCtrlK = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k';
+    const isSlash = e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !isTypingTarget;
+    if (!isCtrlK && !isSlash) return;
+
+    const searchInput = $('global-provider-search');
+    if (!searchInput) return;
+    e.preventDefault();
+    const providersTab = document.querySelector('.nav-item[data-view="providers"]');
+    if (providersTab && !$('view-providers')?.classList.contains('active')) {
+      providersTab.click();
+    }
+    searchInput.focus();
+    searchInput.select();
+  });
+
   $('providers-list').addEventListener('input', (e) => {
     const inp = e.target.closest('[data-filter-pid]');
     if (!inp || !state.app) return;
@@ -1336,16 +1892,27 @@ function setupEvents() {
         const toggleBtn = table.parentElement?.querySelector('[data-act="toggle-collapse"]');
         if (toggleBtn) toggleBtn.textContent = 'Hide';
       }
+      const extraTerms = getNonProviderSearchTokens(
+        p,
+        state.app.codexStatus,
+        getGlobalSearchTokens()
+      );
       table.innerHTML = renderProviderModelsRows(
         p,
         state.app.defaultModel,
         inp.value,
-        state.providerTierFilters[pid] ?? 'all'
+        state.providerTierFilters[pid] ?? 'all',
+        extraTerms
       );
     }
   });
 
   $('providers-list').addEventListener('click', async (e) => {
+    if (e.target.closest('#btn-reset-empty-search')) {
+      clearGlobalSearch();
+      $('global-provider-search')?.focus();
+      return;
+    }
     const btn = e.target.closest('[data-act]');
     if (!btn) return;
     const act = btn.dataset.act;
@@ -1539,6 +2106,61 @@ function setupEvents() {
         toast(err.message, 'err');
       } finally {
         setButtonBusy(btn, false, '', 'Test');
+      }
+      return;
+    }
+
+    if (act === 'open-codex') {
+      await openCodexConnectorModal();
+      return;
+    }
+
+    if (act === 'codex-quick-import') {
+      setButtonBusy(btn, true, 'Connecting...');
+      try {
+        const res = await api('/api/codex/import-cli', {
+          method: 'POST',
+          body: JSON.stringify({ includeHiddenCodexCache: state.codexIncludeHidden }),
+        });
+        toast(
+          `Connected ChatGPT Codex (${res.imported?.email || 'OAuth'}) with ${res.syncRes?.count ?? 0} model(s).`
+        );
+        await refreshState();
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        setButtonBusy(btn, false, '', 'Connect Codex CLI');
+      }
+      return;
+    }
+
+    if (act === 'codex-quick-sync') {
+      setButtonBusy(btn, true, 'Syncing...');
+      try {
+        const res = await api('/api/codex/sync-models', {
+          method: 'POST',
+          body: JSON.stringify({ includeHiddenCodexCache: state.codexIncludeHidden }),
+        });
+        toast(`Synced ${res.syncRes?.count ?? 0} ChatGPT Codex model(s).`);
+        await refreshState();
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        setButtonBusy(btn, false, '', 'Sync Models');
+      }
+      return;
+    }
+
+    if (act === 'codex-quick-disconnect') {
+      if (!confirm('Disconnect ChatGPT Codex and remove its models from Configurer & OpenCode? (Your OpenAI API key stays untouched.)')) return;
+      btn.disabled = true;
+      try {
+        await api('/api/codex/disconnect', { method: 'POST' });
+        toast('Disconnected ChatGPT Codex.');
+        await refreshState();
+      } catch (err) {
+        toast(err.message, 'err');
+        btn.disabled = false;
       }
       return;
     }
