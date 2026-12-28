@@ -298,3 +298,137 @@ export async function testProviderConnection({
     clearTimeout(timer);
   }
 }
+
+function resolveHealthEndpoint(root, apiFormat, model) {
+  const proto = resolveProtocolPaths(root, apiFormat);
+  const natures = Array.isArray(model?.natures) ? model.natures : [];
+  const isEmbeddingOnly =
+    natures.includes('embedding') &&
+    !natures.includes('text') &&
+    !natures.includes('code') &&
+    !natures.includes('thinking');
+  if (isEmbeddingOnly && apiFormat !== 'anthropic') {
+    return {
+      url: `${root}/embeddings`,
+      body: { model: model.modelID, input: 'ok' },
+    };
+  }
+  const chatBody = proto.makeChatBody(model.modelID, 'Say ok', 1);
+  if (apiFormat !== 'anthropic') {
+    chatBody.stream = true;
+  }
+  return { url: proto.chatUrl, body: chatBody };
+}
+
+export async function probeProviderModelsHealth({
+  baseURL,
+  apiKey = '',
+  apiFormat = 'openai',
+  models = [],
+  concurrency = 5,
+  timeoutMs = 8000,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const root = normalizeBaseUrl(baseURL);
+  if (!root || !Array.isArray(models) || models.length === 0) {
+    return {
+      ok: true,
+      results: [],
+      summary: { total: 0, healthy: 0, timeout: 0, dead: 0, billing: 0, error: 0 },
+    };
+  }
+
+  const results = new Array(models.length);
+  for (let i = 0; i < models.length; i += concurrency) {
+    const slice = models.slice(i, i + concurrency);
+    await Promise.all(
+      slice.map(async (model, offset) => {
+        const idx = i + offset;
+        const modelID = model.modelID || model.id || model.alias;
+        const alias = model.alias || modelID;
+        const ep = resolveHealthEndpoint(root, apiFormat, { ...model, modelID });
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        const startedAt = Date.now();
+
+        try {
+          const res = await fetchImpl(ep.url, {
+            method: 'POST',
+            headers: buildAuthHeaders(apiKey, apiFormat),
+            body: JSON.stringify(ep.body),
+            signal: controller.signal,
+          });
+          const latencyMs = Date.now() - startedAt;
+
+          if (res.ok) {
+            await res.body?.cancel?.().catch(() => {});
+            results[idx] = {
+              alias,
+              modelID,
+              status: 'healthy',
+              httpStatus: res.status,
+              latencyMs,
+              error: null,
+            };
+            return;
+          }
+
+          const rawText = await res.text().catch(() => '');
+          let parsed = null;
+          try {
+            parsed = rawText ? JSON.parse(rawText) : null;
+          } catch {
+            parsed = null;
+          }
+          const detail =
+            parsed?.error?.message ||
+            parsed?.detail ||
+            parsed?.message ||
+            rawText.slice(0, 140).replace(/\s+/g, ' ').trim();
+
+          let status = 'error';
+          if (
+            res.status === 404 ||
+            res.status === 410 ||
+            (res.status === 400 && /model_not_found|does not exist|not supported when using|unknown model/i.test(detail))
+          ) {
+            status = 'dead';
+          } else if (
+            res.status === 402 ||
+            (res.status === 403 && /bill|credit|payment|quota|balance|tier/i.test(detail))
+          ) {
+            status = 'billing';
+          }
+
+          results[idx] = {
+            alias,
+            modelID,
+            status,
+            httpStatus: res.status,
+            latencyMs,
+            error: `HTTP ${res.status}${detail ? `: ${detail}` : ''}`,
+          };
+        } catch (err) {
+          const latencyMs = Date.now() - startedAt;
+          const isTimeout = err?.name === 'AbortError' || /timeout|aborted/i.test(String(err?.message));
+          results[idx] = {
+            alias,
+            modelID,
+            status: isTimeout ? 'timeout' : 'error',
+            httpStatus: 0,
+            latencyMs,
+            error: isTimeout ? `Timed out after ${timeoutMs}ms` : err?.message || 'Request failed',
+          };
+        } finally {
+          clearTimeout(timer);
+        }
+      })
+    );
+  }
+
+  const summary = { total: results.length, healthy: 0, timeout: 0, dead: 0, billing: 0, error: 0 };
+  for (const r of results) {
+    if (r && summary[r.status] !== undefined) summary[r.status]++;
+  }
+  return { ok: true, results, summary };
+}

@@ -97,12 +97,30 @@ async function readFileIfExists(filePath) {
   }
 }
 
+async function cleanupStaleTempFiles(dirPath, { maxAgeMs = 60_000, nowMs = Date.now() } = {}) {
+  try {
+    const entries = await fs.readdir(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile() || !/\.tmp-\d+-\d+/.test(entry.name)) continue;
+      const fullPath = path.join(dirPath, entry.name);
+      const st = await fs.stat(fullPath).catch(() => null);
+      if (st && (st.size === 0 || nowMs - st.mtimeMs > maxAgeMs) && nowMs - st.mtimeMs > 15_000) {
+        await fs.rm(fullPath, { force: true }).catch(() => {});
+      }
+    }
+  } catch {
+    // Best-effort cleanup of orphaned temp files only.
+  }
+}
+
 async function writeJsonPretty(filePath, data) {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
   const serialized = `${JSON.stringify(data, null, 2)}\n`;
-  await fs.writeFile(tempPath, serialized, 'utf8');
+  let wrote = false;
   try {
+    await fs.writeFile(tempPath, serialized, 'utf8');
+    wrote = true;
     const retryCodes = new Set(['EPERM', 'EBUSY', 'EACCES']);
     for (let attempt = 0; attempt < 6; attempt++) {
       try {
@@ -119,6 +137,11 @@ async function writeJsonPretty(filePath, data) {
         await new Promise((r) => setTimeout(r, 40 * (attempt + 1)));
       }
     }
+  } catch (err) {
+    if (!wrote) {
+      await fs.rm(tempPath, { force: true }).catch(() => {});
+    }
+    throw err;
   } finally {
     await fs.rm(tempPath, { force: true }).catch(() => {});
   }
@@ -180,26 +203,35 @@ function normalizeProviderRecord(id, raw, sourceFile, authStore, providerMeta = 
 
     models[alias] = {
       alias,
-      name: modelObj.name ?? alias,
-      displayName: stripDesktopLabels(modelObj.name ?? alias),
+      name: modelObj.name ?? cached?.displayName ?? alias,
+      displayName: stripDesktopLabels(modelObj.name ?? cached?.displayName ?? alias),
       modelID,
       limit: {
-        context: modelObj.limit?.context ?? null,
-        output: modelObj.limit?.output ?? null,
+        context: modelObj.limit?.context ?? cached?.contextLimit ?? null,
+        output: modelObj.limit?.output ?? cached?.outputLimit ?? null,
       },
-      tools: modelObj.capabilities?.tools ?? modelObj.tool_call ?? null,
+      tools: modelObj.capabilities?.tools ?? modelObj.tool_call ?? cached?.tools ?? null,
       reasoning: Boolean(
         modelObj.reasoning === true ||
           modelObj.capabilities?.reasoning?.supported ||
           modelObj.compatibility?.reasoningField ||
           modelObj.body?.chat_template_kwargs?.enable_thinking ||
+          cached?.reasoning ||
           natures.includes('thinking')
+      ),
+      reasoningField:
+        modelObj.compatibility?.reasoningField ?? cached?.reasoningField ?? 'reasoning_content',
+      enableThinkingParam: Boolean(
+        modelObj.body?.chat_template_kwargs?.enable_thinking ?? cached?.enableThinkingParam
       ),
       pricingTier,
       priceSummary,
       costInput: cached?.costInput ?? rawCost?.input ?? null,
       costOutput: cached?.costOutput ?? rawCost?.output ?? null,
       natures,
+      healthStatus: cached?.healthStatus ?? null,
+      healthError: cached?.healthError ?? null,
+      healthCheckedAt: cached?.healthCheckedAt ?? null,
       disabled: Boolean(modelObj.disabled) || blacklistSet.has(alias),
       raw: modelObj,
     };
@@ -296,8 +328,17 @@ export function buildV2ModelEntry({
     baseURL,
   });
 
+  const formattedName = formatDesktopModelName(baseName, { pricingTier, natures }, desktopLabels);
+  if (disabled) {
+    const compact = { name: formattedName, disabled: true };
+    if (modelID && modelID.trim() && modelID.trim() !== alias) {
+      compact.modelID = modelID.trim();
+    }
+    return compact;
+  }
+
   const entry = {
-    name: formatDesktopModelName(baseName, { pricingTier, natures }, desktopLabels),
+    name: formattedName,
   };
 
   if (modelID && modelID.trim() && modelID.trim() !== alias) {
@@ -417,8 +458,55 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
   const hasOverrides = Object.keys(pathOverrides).length > 0;
   const authBridge =
     options.authBridge !== undefined ? options.authBridge : hasOverrides ? null : createLiveAuthBridge();
+  const defaultLiveCacheTtl = options.authBridge !== undefined ? 0 : 30_000;
+  const liveAuthCacheTtlMs = Number.isFinite(options.liveAuthCacheTtlMs)
+    ? options.liveAuthCacheTtlMs
+    : defaultLiveCacheTtl;
+  let cachedLiveCreds = null;
+  let cachedLiveCredsAt = 0;
+  let pendingLiveCredsPromise = null;
+
+  let writeQueue = Promise.resolve();
+  function withWriteLock(fn) {
+    const task = writeQueue.then(fn, fn);
+    writeQueue = task.catch(() => {});
+    return task;
+  }
+
+  function invalidateLiveAuthCache() {
+    cachedLiveCreds = null;
+    cachedLiveCredsAt = 0;
+  }
+
+  async function readLiveAuthCreds({ forceRefresh = false } = {}) {
+    if (!authBridge?.listAuth) return [];
+    const now = Date.now();
+    if (!forceRefresh && cachedLiveCreds !== null && now - cachedLiveCredsAt < liveAuthCacheTtlMs) {
+      return cachedLiveCreds;
+    }
+    if (!forceRefresh && pendingLiveCredsPromise) {
+      return pendingLiveCredsPromise;
+    }
+    const run = Promise.resolve()
+      .then(() => authBridge.listAuth())
+      .then((creds) => {
+        const normalized = Array.isArray(creds) ? creds : [];
+        cachedLiveCreds = normalized;
+        cachedLiveCredsAt = Date.now();
+        return normalized;
+      })
+      .catch(() => cachedLiveCreds ?? [])
+      .finally(() => {
+        if (pendingLiveCredsPromise === run) {
+          pendingLiveCredsPromise = null;
+        }
+      });
+    pendingLiveCredsPromise = run;
+    return run;
+  }
 
   async function readDocuments() {
+    void cleanupStaleTempFiles(paths.configDir);
     const [rawJson, rawJsonc, rawAuth, rawMeta] = await Promise.all([
       readFileIfExists(paths.opencodeJson),
       readFileIfExists(paths.opencodeJsonc),
@@ -448,7 +536,80 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
     };
   }
 
-  async function saveProviderModelsMetadata(providerId, entries) {
+function mergeRichModelMetadata(existing = {}, item = {}) {
+  const meta = item?.meta ?? item ?? {};
+  const contextLimit = Number.isFinite(item?.contextLimit)
+    ? Number(item.contextLimit)
+    : Number.isFinite(item?.limit?.context)
+      ? Number(item.limit.context)
+      : existing?.contextLimit ?? null;
+  const outputLimit = Number.isFinite(item?.outputLimit)
+    ? Number(item.outputLimit)
+    : Number.isFinite(item?.limit?.output)
+      ? Number(item.limit.output)
+      : existing?.outputLimit ?? null;
+  const toolsVal =
+    typeof item?.tools === 'boolean'
+      ? item.tools
+      : typeof item?.capabilities?.tools === 'boolean'
+        ? item.capabilities.tools
+        : existing?.tools ?? null;
+  const reasoningVal =
+    typeof item?.reasoning === 'boolean'
+      ? item.reasoning
+      : item?.capabilities?.reasoning?.supported ||
+          item?.compatibility?.reasoningField ||
+          item?.body?.chat_template_kwargs?.enable_thinking
+        ? true
+        : existing?.reasoning ?? null;
+  const reasoningFieldVal =
+    item?.reasoningField ?? item?.compatibility?.reasoningField ?? existing?.reasoningField ?? null;
+  const enableThinkingVal =
+    typeof item?.enableThinkingParam === 'boolean'
+      ? item.enableThinkingParam
+      : typeof item?.body?.chat_template_kwargs?.enable_thinking === 'boolean'
+        ? item.body.chat_template_kwargs.enable_thinking
+        : existing?.enableThinkingParam ?? null;
+  const displayNameVal = item?.name ? stripDesktopLabels(item.name) : existing?.displayName ?? null;
+  const pricingTier =
+    meta.pricingTier && meta.pricingTier !== 'unknown'
+      ? meta.pricingTier
+      : existing?.pricingTier ?? meta.pricingTier ?? 'unknown';
+
+  return {
+    pricingTier,
+    priceSummary: meta.priceSummary ?? existing?.priceSummary ?? '',
+    costInput: Number.isFinite(meta.costInput)
+      ? Number(meta.costInput)
+      : existing?.costInput ?? null,
+    costOutput: Number.isFinite(meta.costOutput)
+      ? Number(meta.costOutput)
+      : existing?.costOutput ?? null,
+    natures: Array.isArray(meta.natures) && meta.natures.length > 0 ? meta.natures : existing?.natures ?? [],
+    ...(displayNameVal ? { displayName: displayNameVal } : {}),
+    ...(contextLimit !== null ? { contextLimit } : {}),
+    ...(outputLimit !== null ? { outputLimit } : {}),
+    ...(toolsVal !== null ? { tools: toolsVal } : {}),
+    ...(reasoningVal !== null ? { reasoning: reasoningVal } : {}),
+    ...(reasoningFieldVal ? { reasoningField: reasoningFieldVal } : {}),
+    ...(enableThinkingVal !== null ? { enableThinkingParam: enableThinkingVal } : {}),
+    ...(meta.healthStatus !== undefined
+      ? {
+          healthStatus: meta.healthStatus,
+          healthError: meta.healthError ?? null,
+          healthCheckedAt: meta.healthCheckedAt ?? new Date().toISOString(),
+        }
+      : existing?.healthStatus !== undefined
+        ? {
+            healthStatus: existing.healthStatus,
+            healthError: existing.healthError ?? null,
+            healthCheckedAt: existing.healthCheckedAt ?? null,
+          }
+        : {}),
+  };
+}
+
+  async function saveProviderModelsMetadataUnlocked(providerId, entries) {
     if (!providerId || !Array.isArray(entries) || entries.length === 0) return;
     const { metaDoc } = await readDocuments();
     const nextMeta = structuredClone(metaDoc ?? { providers: {} });
@@ -459,14 +620,18 @@ export function createConfigStore(pathOverrides = {}, options = {}) {
       const modelID = item?.modelID ?? item?.id;
       if (!modelID) continue;
       const meta = item?.meta ?? item;
-      if (!meta || (!meta.pricingTier && !Array.isArray(meta.natures))) continue;
-      nextMeta.providers[providerId][modelID] = {
-        pricingTier: meta.pricingTier ?? 'unknown',
-        priceSummary: meta.priceSummary ?? '',
-        costInput: Number.isFinite(meta.costInput) ? Number(meta.costInput) : null,
-        costOutput: Number.isFinite(meta.costOutput) ? Number(meta.costOutput) : null,
-        natures: Array.isArray(meta.natures) ? meta.natures : [],
-      };
+      const existing = nextMeta.providers[providerId][modelID] ?? {};
+      const hasMeta =
+        meta &&
+        (meta.pricingTier ||
+          Array.isArray(meta.natures) ||
+          meta.healthStatus !== undefined ||
+          Number.isFinite(item?.contextLimit) ||
+          Number.isFinite(item?.limit?.context) ||
+          Number.isFinite(item?.outputLimit) ||
+          Number.isFinite(item?.limit?.output));
+      if (!hasMeta) continue;
+      nextMeta.providers[providerId][modelID] = mergeRichModelMetadata(existing, item);
     }
 
     await writeJsonPretty(paths.metadataJson, nextMeta);
@@ -663,15 +828,13 @@ function convertV1ProviderToV2(rawV1) {
     return timestamp;
   }
 
-  async function pruneAutoSyncBackups(keepCount = 15) {
+  async function pruneBackups({ keepAuto = 15, keepManual = 25 } = {}) {
     try {
       const entries = await fs.readdir(paths.backupsDir, { withFileTypes: true });
-      const autoDirs = entries
-        .filter((e) => e.isDirectory() && e.name.includes('_auto-sync-'))
-        .map((e) => e.name)
-        .sort()
-        .reverse();
-      for (const oldName of autoDirs.slice(keepCount)) {
+      const dirs = entries.filter((e) => e.isDirectory()).map((e) => e.name).sort().reverse();
+      const autoDirs = dirs.filter((name) => name.includes('_auto-sync-'));
+      const manualDirs = dirs.filter((name) => !name.includes('_auto-sync-'));
+      for (const oldName of [...autoDirs.slice(keepAuto), ...manualDirs.slice(keepManual)]) {
         await fs.rm(path.join(paths.backupsDir, oldName), { recursive: true, force: true }).catch(() => {});
       }
     } catch {
@@ -679,7 +842,11 @@ function convertV1ProviderToV2(rawV1) {
     }
   }
 
-  async function mergeLiveAuth(authDoc) {
+  async function pruneAutoSyncBackups(keepCount = 15) {
+    return pruneBackups({ keepAuto: keepCount, keepManual: 25 });
+  }
+
+  async function mergeLiveAuth(authDoc, { skipLiveAuth = false, forceRefresh = false } = {}) {
     const merged = {};
     for (const [id, entry] of Object.entries(authDoc ?? {})) {
       if (entry && typeof entry === 'object') {
@@ -687,8 +854,8 @@ function convertV1ProviderToV2(rawV1) {
       }
     }
 
-    if (authBridge?.listAuth) {
-      const liveCreds = await authBridge.listAuth().catch(() => []);
+    if (!skipLiveAuth && authBridge?.listAuth) {
+      const liveCreds = await readLiveAuthCreds({ forceRefresh });
       for (const cred of liveCreds) {
         const id = cred?.integrationID;
         if (!id) continue;
@@ -791,6 +958,10 @@ function convertV1ProviderToV2(rawV1) {
       'utf8'
     );
 
+    if (!reason.startsWith('auto-sync')) {
+      await pruneBackups({ keepAuto: 15, keepManual: 25 });
+    }
+
     return { backupId, path: targetDir };
   }
 
@@ -846,6 +1017,7 @@ function convertV1ProviderToV2(rawV1) {
       }
     }
 
+    invalidateLiveAuthCache();
     return restored;
   }
 
@@ -942,14 +1114,16 @@ function convertV1ProviderToV2(rawV1) {
 
     if (isApiKeyMode && apiKey && apiKey.trim() && authBridge?.setApiKey) {
       await authBridge.setApiKey({ integrationID: id, key: apiKey.trim(), label: 'API key' });
+      invalidateLiveAuthCache();
     } else if (authMode === 'envVar' && authBridge?.removeAuth) {
       await authBridge.removeAuth(id);
+      invalidateLiveAuthCache();
     }
 
     if (typeof desktopLabels === 'boolean' || typeof desktopLabels === 'string') {
       await saveDesktopLabelsPreference(labelStyle);
     }
-    await saveProviderModelsMetadata(id, models);
+    await saveProviderModelsMetadataUnlocked(id, models);
 
     return { backup, providerId: id, targetFile: paths.opencodeJson };
   }
@@ -981,7 +1155,7 @@ function convertV1ProviderToV2(rawV1) {
       }
       syncCatalogDedupTombstones(nextJson.providers[providerId], true);
       await writeJsonPretty(paths.opencodeJson, nextJson);
-      await saveProviderModelsMetadata(providerId, modelInputs);
+      await saveProviderModelsMetadataUnlocked(providerId, modelInputs);
       return { backup, targetFile: paths.opencodeJson, count: modelInputs.length };
     }
 
@@ -1003,7 +1177,7 @@ function convertV1ProviderToV2(rawV1) {
     }
     syncCatalogDedupTombstones(nextJsonc[mapKey][providerId], mapKey === 'providers');
     await writeJsonPretty(paths.opencodeJsonc, nextJsonc);
-    await saveProviderModelsMetadata(providerId, modelInputs);
+    await saveProviderModelsMetadataUnlocked(providerId, modelInputs);
     return { backup, targetFile: paths.opencodeJsonc, count: modelInputs.length };
   }
 
@@ -1022,10 +1196,12 @@ function convertV1ProviderToV2(rawV1) {
       await saveDesktopLabelsPreference(targetStyle);
     }
 
-    const backup = await createBackup(`desktop-labels-${providerId || 'all'}`);
     let updatedModels = 0;
     let updatedProviders = 0;
     const updatedFiles = [];
+    const nextMeta = structuredClone(metaDoc ?? { providers: {} });
+    nextMeta.providers = nextMeta.providers ?? {};
+    let metaChanged = false;
 
     const enrichMap = (docMap, isV2) => {
       let fileTouched = false;
@@ -1033,14 +1209,16 @@ function convertV1ProviderToV2(rawV1) {
         if (providerId && pid !== providerId) continue;
         if (!rawProvider?.models || typeof rawProvider.models !== 'object') continue;
         const pBaseURL = rawProvider.settings?.baseURL ?? rawProvider.options?.baseURL ?? '';
-        const pMeta = metaDoc?.providers?.[pid] ?? {};
+        nextMeta.providers[pid] = nextMeta.providers[pid] ?? {};
+        const pMeta = nextMeta.providers[pid];
         updatedProviders++;
 
         for (const [alias, rawModel] of Object.entries(rawProvider.models)) {
           if (!rawModel || typeof rawModel !== 'object' || isCatalogDedupTombstone(rawModel)) continue;
+          const prevSerialized = JSON.stringify(rawModel);
           const modelID = rawModel.modelID ?? rawModel.id ?? alias;
           const cached = pMeta[modelID] ?? pMeta[alias] ?? null;
-          const baseName = stripDesktopLabels(rawModel.name ?? alias);
+          const baseName = stripDesktopLabels(rawModel.name ?? cached?.displayName ?? alias);
           const inferredNatures = detectModelNatures({
             id: modelID,
             name: baseName,
@@ -1057,7 +1235,9 @@ function convertV1ProviderToV2(rawV1) {
           });
           const natures =
             Array.isArray(cached?.natures) && cached.natures.length > 0
-              ? Array.from(new Set([...cached.natures, ...inferredNatures.filter((n) => n !== 'text')]))
+              ? Array.from(
+                  new Set([...cached.natures, ...inferredNatures.filter((n) => n !== 'text')])
+                )
               : inferredNatures;
 
           const rawCost = Array.isArray(rawModel.cost) ? rawModel.cost[0] : rawModel.cost;
@@ -1079,8 +1259,36 @@ function convertV1ProviderToV2(rawV1) {
               ? { input: Number(cached.costInput), output: Number(cached.costOutput) }
               : extractCostValues(null, pricingTier);
           const modalities = extractModalitiesFromNatures(natures);
+          const formattedName = formatDesktopModelName(baseName, { pricingTier, natures }, targetStyle);
 
-          rawModel.name = formatDesktopModelName(baseName, { pricingTier, natures }, targetStyle);
+          if (isV2 && rawModel.disabled === true) {
+            const snapshotted = mergeRichModelMetadata(cached ?? {}, {
+              ...rawModel,
+              name: baseName,
+              meta: {
+                pricingTier,
+                natures,
+                costInput: resolvedCost?.input ?? cached?.costInput ?? null,
+                costOutput: resolvedCost?.output ?? cached?.costOutput ?? null,
+              },
+            });
+            if (JSON.stringify(cached) !== JSON.stringify(snapshotted)) {
+              pMeta[modelID] = snapshotted;
+              metaChanged = true;
+            }
+            const compact = { name: formattedName, disabled: true };
+            if (rawModel.modelID && rawModel.modelID !== alias) {
+              compact.modelID = rawModel.modelID;
+            }
+            rawProvider.models[alias] = compact;
+            updatedModels++;
+            if (JSON.stringify(compact) !== prevSerialized) {
+              fileTouched = true;
+            }
+            continue;
+          }
+
+          rawModel.name = formattedName;
 
           if (isV2) {
             if (rawModel.capabilities || modalities.input.length > 1 || modalities.output.length > 1) {
@@ -1112,7 +1320,9 @@ function convertV1ProviderToV2(rawV1) {
           }
 
           updatedModels++;
-          fileTouched = true;
+          if (JSON.stringify(rawModel) !== prevSerialized) {
+            fileTouched = true;
+          }
         }
         const extraCatalogKeys =
           catalogModelsByProvider && Array.isArray(catalogModelsByProvider[pid])
@@ -1126,25 +1336,33 @@ function convertV1ProviderToV2(rawV1) {
       return fileTouched;
     };
 
-    if (jsonDoc?.providers) {
-      const nextJson = structuredClone(jsonDoc);
-      if (enrichMap(nextJson.providers, true)) {
+    const nextJson = jsonDoc?.providers ? structuredClone(jsonDoc) : null;
+    const jsonChanged = Boolean(nextJson?.providers && enrichMap(nextJson.providers, true));
+
+    const nextJsonc = jsoncDoc ? structuredClone(jsoncDoc) : null;
+    const jsoncMapKey = nextJsonc?.providers ? 'providers' : 'provider';
+    const jsoncChanged = Boolean(
+      nextJsonc?.[jsoncMapKey] && enrichMap(nextJsonc[jsoncMapKey], jsoncMapKey === 'providers')
+    );
+
+    if (providerId && updatedProviders === 0) {
+      throw new ConfigStoreError(`Provider "${providerId}" was not found.`);
+    }
+
+    let backup = null;
+    if (jsonChanged || jsoncChanged) {
+      backup = await createBackup(`desktop-labels-${providerId || 'all'}`);
+      if (jsonChanged) {
         await writeJsonPretty(paths.opencodeJson, nextJson);
         updatedFiles.push(paths.opencodeJson);
       }
-    }
-
-    if (jsoncDoc) {
-      const nextJsonc = structuredClone(jsoncDoc);
-      const mapKey = nextJsonc.providers ? 'providers' : 'provider';
-      if (nextJsonc[mapKey] && enrichMap(nextJsonc[mapKey], mapKey === 'providers')) {
+      if (jsoncChanged) {
         await writeJsonPretty(paths.opencodeJsonc, nextJsonc);
         updatedFiles.push(paths.opencodeJsonc);
       }
     }
-
-    if (providerId && updatedProviders === 0) {
-      throw new ConfigStoreError(`Provider "${providerId}" was not found.`);
+    if (metaChanged) {
+      await writeJsonPretty(paths.metadataJson, nextMeta);
     }
 
     return {
@@ -1195,11 +1413,16 @@ function convertV1ProviderToV2(rawV1) {
     let added = 0;
     let updated = 0;
     let removed = 0;
+    let activeChanged = 0;
 
     for (const alias of removeAliases) {
       if (Object.prototype.hasOwnProperty.call(providerObj.models, alias)) {
+        const wasDisabled = isV2
+          ? Boolean(providerObj.models[alias]?.disabled)
+          : Array.isArray(providerObj.blacklist) && providerObj.blacklist.includes(alias);
         delete providerObj.models[alias];
         removed++;
+        if (!wasDisabled) activeChanged++;
         if (doc.model === `${providerId}/${alias}`) {
           delete doc.model;
         }
@@ -1249,9 +1472,11 @@ function convertV1ProviderToV2(rawV1) {
       if (!existed) {
         providerObj.models[modelInput.alias] = built;
         added++;
+        if (!prevDisabled) activeChanged++;
       } else if (prevSerialized !== nextSerialized) {
         providerObj.models[modelInput.alias] = built;
         updated++;
+        if (!existingDisabled || !prevDisabled) activeChanged++;
       }
     }
 
@@ -1284,13 +1509,7 @@ function convertV1ProviderToV2(rawV1) {
       const modelID = item?.modelID ?? item?.alias;
       const meta = item?.meta;
       if (!modelID || !meta || (!meta.pricingTier && !Array.isArray(meta.natures))) continue;
-      const normalized = {
-        pricingTier: meta.pricingTier ?? 'unknown',
-        priceSummary: meta.priceSummary ?? '',
-        costInput: Number.isFinite(meta.costInput) ? Number(meta.costInput) : null,
-        costOutput: Number.isFinite(meta.costOutput) ? Number(meta.costOutput) : null,
-        natures: Array.isArray(meta.natures) ? meta.natures : [],
-      };
+      const normalized = mergeRichModelMetadata(nextProviderMeta[modelID] ?? {}, item);
       if (JSON.stringify(nextProviderMeta[modelID]) !== JSON.stringify(normalized)) {
         nextProviderMeta[modelID] = normalized;
         metaChanged = true;
@@ -1309,6 +1528,7 @@ function convertV1ProviderToV2(rawV1) {
       added,
       updated,
       removed,
+      activeChanged,
       backup,
       targetFile: inJson ? paths.opencodeJson : paths.opencodeJsonc,
     };
@@ -1380,6 +1600,7 @@ function convertV1ProviderToV2(rawV1) {
     if (removeAuth && authBridge?.removeAuth) {
       const removed = await authBridge.removeAuth(providerId);
       if (removed?.removed > 0) changed = true;
+      invalidateLiveAuthCache();
     }
 
     if (!changed) {
@@ -1413,6 +1634,7 @@ function convertV1ProviderToV2(rawV1) {
           label: 'API key',
         });
       }
+      invalidateLiveAuthCache();
       return { backup };
     }
 
@@ -1443,6 +1665,7 @@ function convertV1ProviderToV2(rawV1) {
       if (authBridge?.removeAuth) {
         await authBridge.removeAuth(providerId);
       }
+      invalidateLiveAuthCache();
       return { backup };
     }
 
@@ -1452,6 +1675,7 @@ function convertV1ProviderToV2(rawV1) {
       if (authBridge?.removeAuth) {
         await authBridge.removeAuth(providerId);
       }
+      invalidateLiveAuthCache();
       return { backup };
     }
 
@@ -1471,7 +1695,7 @@ function convertV1ProviderToV2(rawV1) {
     return { backup };
   }
 
-  async function getResolvedApiKey(providerId) {
+  async function getResolvedApiKey(providerId, { skipLiveAuth = false } = {}) {
     const { jsonDoc, jsoncDoc, authDoc } = await readDocuments();
     const raw =
       jsonDoc?.providers?.[providerId] ??
@@ -1483,7 +1707,10 @@ function convertV1ProviderToV2(rawV1) {
       if (m) return process.env[m[1]] ?? '';
       return inline;
     }
-    const mergedAuth = await mergeLiveAuth(authDoc);
+    if (typeof authDoc?.[providerId]?.key === 'string' && authDoc[providerId].key.trim()) {
+      return authDoc[providerId].key.trim();
+    }
+    const mergedAuth = await mergeLiveAuth(authDoc, { skipLiveAuth });
     return mergedAuth?.[providerId]?.key ?? '';
   }
 
@@ -1508,6 +1735,9 @@ function convertV1ProviderToV2(rawV1) {
     let updatedModels = 0;
     let updatedProviders = 0;
     const updatedFiles = [];
+    const labelStyle = resolveDesktopLabelStyle(metaDoc);
+    nextMeta.providers = nextMeta.providers ?? {};
+    let metaChanged = false;
 
     const applyToMap = (docMap, isV2) => {
       let fileTouched = false;
@@ -1515,7 +1745,8 @@ function convertV1ProviderToV2(rawV1) {
         if (providerId && pid !== providerId) continue;
         if (!rawProvider?.models || typeof rawProvider.models !== 'object') continue;
         const pBaseURL = rawProvider.settings?.baseURL ?? rawProvider.options?.baseURL ?? '';
-        const pMeta = metaDoc?.providers?.[pid] ?? {};
+        nextMeta.providers[pid] = nextMeta.providers[pid] ?? {};
+        const pMeta = nextMeta.providers[pid];
         const blacklistSet = new Set(Array.isArray(rawProvider.blacklist) ? rawProvider.blacklist : []);
         let providerChanged = false;
         updatedProviders++;
@@ -1557,14 +1788,70 @@ function convertV1ProviderToV2(rawV1) {
 
           if (isV2) {
             const wasDisabled = Boolean(rawModel.disabled);
+            const prevSerialized = JSON.stringify(rawModel);
+            const snapshotted = mergeRichModelMetadata(cached ?? {}, {
+              ...rawModel,
+              meta: {
+                pricingTier,
+                natures:
+                  cached?.natures ??
+                  detectModelNatures({
+                    id: modelID,
+                    name: stripDesktopLabels(rawModel.name ?? cached?.displayName ?? alias),
+                    capabilities: rawModel.capabilities,
+                    compatibility: rawModel.compatibility,
+                  }),
+                costInput: rawCost?.input ?? cached?.costInput ?? null,
+                costOutput: rawCost?.output ?? cached?.costOutput ?? null,
+              },
+            });
+            if (JSON.stringify(cached) !== JSON.stringify(snapshotted)) {
+              pMeta[modelID] = snapshotted;
+              metaChanged = true;
+            }
             if (!targetEnabled) {
-              rawModel.disabled = true;
+              const compact = {
+                name: rawModel.name ?? formatDesktopModelName(cached?.displayName ?? alias, snapshotted, labelStyle),
+                disabled: true,
+              };
+              if (rawModel.modelID && rawModel.modelID !== alias) {
+                compact.modelID = rawModel.modelID;
+              }
+              rawProvider.models[alias] = compact;
               if (!wasDisabled) {
                 updatedModels++;
                 providerChanged = true;
+              } else if (JSON.stringify(compact) !== prevSerialized) {
+                providerChanged = true;
               }
             } else if (wasDisabled || Object.prototype.hasOwnProperty.call(rawModel, 'disabled')) {
-              delete rawModel.disabled;
+              const rebuilt = buildV2ModelEntry({
+                alias,
+                name: stripDesktopLabels(rawModel.name ?? cached?.displayName ?? alias),
+                modelID: rawModel.modelID ?? (modelID !== alias ? modelID : ''),
+                contextLimit: rawModel.limit?.context ?? snapshotted.contextLimit,
+                outputLimit: rawModel.limit?.output ?? snapshotted.outputLimit,
+                tools: rawModel.capabilities?.tools ?? snapshotted.tools ?? true,
+                reasoning: Boolean(
+                  rawModel.capabilities?.reasoning?.supported ||
+                    rawModel.compatibility?.reasoningField ||
+                    snapshotted.reasoning ||
+                    snapshotted.natures?.includes('thinking')
+                ),
+                reasoningField:
+                  rawModel.compatibility?.reasoningField ??
+                  snapshotted.reasoningField ??
+                  'reasoning_content',
+                enableThinkingParam: Boolean(
+                  rawModel.body?.chat_template_kwargs?.enable_thinking ??
+                    snapshotted.enableThinkingParam
+                ),
+                meta: snapshotted,
+                desktopLabels: labelStyle,
+                baseURL: pBaseURL,
+                disabled: false,
+              });
+              rawProvider.models[alias] = rebuilt;
               updatedModels++;
               providerChanged = true;
             }
@@ -1655,7 +1942,7 @@ function convertV1ProviderToV2(rawV1) {
       throw new ConfigStoreError(`Provider "${providerId}" was not found.`);
     }
 
-    if (persistRule && scope !== 'model') {
+    if (metaChanged || (persistRule && scope !== 'model')) {
       await writeJsonPretty(paths.metadataJson, nextMeta);
     }
 
@@ -1675,21 +1962,23 @@ function convertV1ProviderToV2(rawV1) {
     loadState,
     createBackup,
     listBackups,
-    restoreBackup,
-    upsertProvider,
+    restoreBackup: (...args) => withWriteLock(() => restoreBackup(...args)),
+    upsertProvider: (...args) => withWriteLock(() => upsertProvider(...args)),
     upsertModel,
-    upsertModels,
-    removeModel,
-    removeProvider,
-    setProviderAuth,
-    setDefaultModel,
+    upsertModels: (...args) => withWriteLock(() => upsertModels(...args)),
+    removeModel: (...args) => withWriteLock(() => removeModel(...args)),
+    removeProvider: (...args) => withWriteLock(() => removeProvider(...args)),
+    setProviderAuth: (...args) => withWriteLock(() => setProviderAuth(...args)),
+    setDefaultModel: (...args) => withWriteLock(() => setDefaultModel(...args)),
     getResolvedApiKey,
-    saveProviderModelsMetadata,
-    syncDesktopLabels,
-    setAutoSyncPreference,
-    saveProviderVisibilityRule,
-    setModelsVisibility,
-    recordAutoSyncTimestamp,
-    reconcileProviderModels,
+    saveProviderModelsMetadata: (...args) =>
+      withWriteLock(() => saveProviderModelsMetadataUnlocked(...args)),
+    syncDesktopLabels: (...args) => withWriteLock(() => syncDesktopLabels(...args)),
+    setAutoSyncPreference: (...args) => withWriteLock(() => setAutoSyncPreference(...args)),
+    saveProviderVisibilityRule: (...args) =>
+      withWriteLock(() => saveProviderVisibilityRule(...args)),
+    setModelsVisibility: (...args) => withWriteLock(() => setModelsVisibility(...args)),
+    recordAutoSyncTimestamp: (...args) => withWriteLock(() => recordAutoSyncTimestamp(...args)),
+    reconcileProviderModels: (...args) => withWriteLock(() => reconcileProviderModels(...args)),
   };
 }

@@ -1,11 +1,23 @@
 #!/usr/bin/env node
+import { ensureCodexBridgeRunning } from '../src/core/codexBridge.mjs';
+import { ensureCodexOpenCodePlugin, resolveCodexPluginFilePath } from '../src/core/codexPlugin.mjs';
 import { createConfigStore } from '../src/core/configStore.mjs';
 import {
   ensureFccServerRunning,
   syncBackgroundAutostart,
   syncOpenCodeFccHooks,
 } from '../src/core/fccAutoStart.mjs';
-import { reloadOpenCodeConfig, validateOpenCodeConfig } from '../src/core/opencodeCli.mjs';
+import {
+  hasActiveOpenCodeSessions,
+  listOpenCodeCatalogModels,
+  reloadOpenCodeConfig,
+  validateOpenCodeConfig,
+} from '../src/core/opencodeCli.mjs';
+import { syncAllProviders } from '../src/core/providerSync.mjs';
+import {
+  ensureRuntimeOpenCodePlugin,
+  removeRuntimeOpenCodePlugin,
+} from '../src/core/runtimePlugin.mjs';
 import {
   PromptEofError,
   c,
@@ -34,15 +46,19 @@ function printHelp() {
 OpenCode Configurer (Terminal)
 
 Usage:
-  opencode-configurer                       Launch interactive terminal configurator
-  opencode-configurer --status              Print current providers, models, and auth summary
-  opencode-configurer --validate            Validate config with "opencode debug config"
-  opencode-configurer --ensure-fcc          Ensure Free Claude Code server (fcc-server) is running
-  opencode-configurer --install-fcc-hooks   Hook OpenCode CLI & VS Code shims to auto-start FCC
-  opencode-configurer --uninstall-fcc-hooks Remove FCC auto-start hooks from OpenCode shims
-  opencode-configurer --install-autostart   Start background Auto-Sync & FCC daemon on login
-  opencode-configurer --uninstall-autostart Remove background Auto-Sync login autostart
-  opencode-configurer --help                Show this help
+  opencode-configurer                         Launch interactive terminal configurator
+  opencode-configurer --status                Print current providers, models, and auth summary
+  opencode-configurer --validate              Validate config with "opencode debug config"
+  opencode-configurer --sync [--quiet]        One-shot sync all providers, compact config & reload if idle
+  opencode-configurer --compact               Compact disabled models in opencode.json cleanly
+  opencode-configurer --install-runtime-plugin Install OpenCode self-healing & local-bridge plugin
+  opencode-configurer --uninstall-runtime-plugin Remove OpenCode self-healing runtime plugin
+  opencode-configurer --ensure-fcc            Ensure Free Claude Code server (fcc-server) is running
+  opencode-configurer --install-fcc-hooks     Hook OpenCode CLI & VS Code shims to auto-start FCC
+  opencode-configurer --uninstall-fcc-hooks   Remove FCC auto-start hooks from OpenCode shims
+  opencode-configurer --install-autostart     (Optional) Run background Auto-Sync daemon on login
+  opencode-configurer --uninstall-autostart   Remove background Auto-Sync login autostart
+  opencode-configurer --help                  Show this help
 `);
 }
 
@@ -68,6 +84,72 @@ async function main() {
     } else {
       printError(`OpenCode config error: ${res.error}`);
       process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (args.has('--install-runtime-plugin') || args.has('--uninstall-runtime-plugin')) {
+    const enable = args.has('--install-runtime-plugin');
+    if (enable) {
+      const res = await ensureRuntimeOpenCodePlugin();
+      const codexPluginPath = resolveCodexPluginFilePath();
+      const fs = await import('node:fs/promises');
+      const hasCodexPlugin = await fs
+        .stat(codexPluginPath)
+        .then((s) => s.isFile())
+        .catch(() => false);
+      if (hasCodexPlugin) {
+        await ensureCodexOpenCodePlugin().catch(() => null);
+      }
+      printSuccess(`Installed OpenCode runtime guard & bridge plugin (${res.pluginPath}).`);
+    } else {
+      const res = await removeRuntimeOpenCodePlugin();
+      printSuccess(`Removed OpenCode runtime guard plugin (${res.pluginPath}).`);
+    }
+    return;
+  }
+
+  if (args.has('--compact')) {
+    const res = await store.syncDesktopLabels();
+    if (!args.has('--quiet')) {
+      printSuccess(
+        `Compacted & synced labels across ${res.updatedProviders} provider(s) (${res.updatedFiles.length} file(s) updated).`
+      );
+    }
+    return;
+  }
+
+  if (args.has('--sync') || args.has('sync')) {
+    const quiet = args.has('--quiet');
+    const noReload = args.has('--no-reload');
+    const noProbe = args.has('--no-probe');
+    await ensureRuntimeOpenCodePlugin().catch(() => null);
+    await ensureFccServerRunning({ waitReadyMs: 1500 }).catch(() => null);
+    await ensureCodexBridgeRunning({ waitReadyMs: 1500 }).catch(() => null);
+
+    const res = await syncAllProviders({
+      store,
+      onlyIfEnabled: false,
+      probeUnknown: !noProbe,
+      timeoutMs: 8000,
+    });
+    const catalog = await listOpenCodeCatalogModels({ timeoutMs: 25000 }).catch(() => null);
+    const labelRes = catalog?.byProvider
+      ? await store.syncDesktopLabels({ catalogModelsByProvider: catalog.byProvider }).catch(() => null)
+      : null;
+
+    const changed =
+      (res.activeChangedCount ?? 0) > 0 || (labelRes?.updatedFiles?.length ?? 0) > 0;
+    if (changed && !noReload) {
+      const busy = await hasActiveOpenCodeSessions().catch(() => false);
+      if (!busy) {
+        await reloadOpenCodeConfig().catch(() => null);
+      }
+    }
+    if (!quiet) {
+      printSuccess(
+        `Synced ${res.syncedCount}/${res.totalProviders} provider(s): +${res.addedCount} added, -${res.removedCount} removed, ${res.updatedCount} updated.`
+      );
     }
     return;
   }
@@ -105,6 +187,7 @@ async function main() {
     return;
   }
 
+  await ensureRuntimeOpenCodePlugin().catch(() => null);
   const prompt = createPromptSession();
   try {
     printBanner(

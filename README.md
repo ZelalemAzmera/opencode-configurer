@@ -29,9 +29,11 @@ A zero-dependency cross-platform (**Linux**, **macOS**, **Windows**) Web UI & Te
   - **Rule-Aware Global & Per-Provider Visibility (`All On`, `Free Only`, `Paid Only`, `All Off`):** Remembers per-provider visibility rules (`settings.providerRules`) so newly added free/paid models and upstream tier flips automatically follow your rule, and auto-promotes legacy V1 `opencode.jsonc` providers to V2 `opencode.json` so OpenCode `v2.6+` hides disabled models reliably.
   - **Legacy Electron ASAR Patch (v2.5.x):** When an Electron `app.asar` bundle is detected, optionally patches native UI chips and **Manage models** `...` Free/Paid bulk actions with full `.configurer-orig` backup/restore.
 - **Anthropic-Compatible & OpenAI-Compatible Endpoints:** Full support for `/v1/models` and Anthropic `/v1/messages` connection tests & billing-tier probes.
-- **Update-Immune Auto-Sync, CLI Shims & FCC Auto-Start:**
-  - Keeps your model list synced automatically every **10 minutes** via background Web/Sync daemon (`--no-open`), with one-click OS login autostart (**Windows** Startup `.vbs`, **Linux** XDG `~/.config/autostart/opencode-configurer.desktop`, **macOS** `~/Library/LaunchAgents/com.opencode.configurer.plist`).
-  - Keeps OpenCode CLI discovery and global npm `@opencode/cli` shims aligned with the newest staged Rune/Desktop sidecar (`rune-opencode.stable/cli`) to eliminate version-mismatch errors after OpenCode Desktop auto-updates, and optionally auto-starts Free Claude Code (`fcc-server`).
+- **Temporary Configure-Once Design + Self-Healing OpenCode Runtime Plugin:**
+  - OpenCode Configurer (`:3847`) does **not** need to run permanently in the background. Configure once and close it anytime.
+  - Installs a lightweight OpenCode plugin (`opencode-configurer-runtime.js` in `~/.config/opencode/plugins/`) that automatically recovers from OpenCode's cold-boot pre-settlement race (e.g., `NVIDIA` reverting to default catalog instead of `NVIDIA NIM` or custom providers missing after a reboot) and auto-starts configured local bridges (`fcc-server` on `:8082`, Codex bridge on `:8083`) directly when OpenCode Desktop/CLI boots.
+  - Compacts disabled model entries inside `opencode.json` while keeping full metadata cached in `.configurer-metadata.json`, keeping boot config lightweight and fast.
+  - Keeps OpenCode CLI discovery and global npm `@opencode/cli` shims aligned with the newest staged Rune/Desktop sidecar (`rune-opencode.stable/cli`) to eliminate version-mismatch errors after OpenCode Desktop auto-updates, plus supports one-shot `opencode-configurer --sync --quiet` without running the Web UI daemon.
 
 ---
 
@@ -76,9 +78,12 @@ npm start
 # Quick flags:
 node bin/cli.mjs --status
 node bin/cli.mjs --validate
+node bin/cli.mjs --sync --quiet
+node bin/cli.mjs --compact
+node bin/cli.mjs --install-runtime-plugin
 node bin/cli.mjs --ensure-fcc
 node bin/cli.mjs --install-fcc-hooks
-node bin/cli.mjs --install-autostart
+node bin/cli.mjs --uninstall-autostart
 ```
 
 ### Global Install (Optional)

@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { resolveOpenCodePaths } from './paths.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -303,6 +304,44 @@ export async function listOpenCodeCatalogModels({ timeoutMs = 15000 } = {}) {
     byProvider[providerId].push(modelId);
   }
   return { ok: true, byProvider, error: null };
+}
+
+export async function hasActiveOpenCodeSessions({
+  dbPath = null,
+  pathOverrides = {},
+  maxBusyAgeMs = 20 * 60 * 1000,
+  nowMs = Date.now(),
+} = {}) {
+  const targetDb =
+    dbPath || path.join(resolveOpenCodePaths(pathOverrides).dataDir, 'opencode.db');
+  try {
+    await fs.access(targetDb);
+  } catch {
+    return false;
+  }
+
+  let db = null;
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    db = new DatabaseSync(targetDb, { readOnly: true, timeout: 500 });
+    const cutoff = nowMs - maxBusyAgeMs;
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS busy FROM session_v2
+         WHERE COALESCE(time_busy, 0) > COALESCE(time_idle, 0)
+           AND COALESCE(time_busy, 0) > ?`
+      )
+      .get(cutoff);
+    return Number(row?.busy ?? 0) > 0;
+  } catch {
+    return false;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close errors on read-only DB handle.
+    }
+  }
 }
 
 export async function reloadOpenCodeConfig() {

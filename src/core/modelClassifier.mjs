@@ -194,9 +194,12 @@ export function buildDesktopLabelTokens({ pricingTier = 'unknown', natures = [] 
   else if (pricingTier === 'paid') tokens.push('PAID');
 
   if (Array.isArray(natures)) {
-    for (const n of natures) {
-      const clean = String(n ?? '').trim().toLowerCase();
-      if (!clean) continue;
+    const cleanList = natures
+      .map((n) => String(n ?? '').trim().toLowerCase())
+      .filter(Boolean);
+    const hasNonText = cleanList.some((n) => n !== 'text');
+    for (const clean of cleanList) {
+      if (hasNonText && clean === 'text') continue;
       if (!tokens.includes(clean)) tokens.push(clean);
     }
   }

@@ -18,7 +18,12 @@ import {
   syncCodexStandaloneProvider,
 } from '../core/codexAuth.mjs';
 import { ensureCodexBridgeRunning, resolveCodexBridgePort } from '../core/codexBridge.mjs';
-import { isTcpPortOpen } from '../core/fccAutoStart.mjs';
+import { isTcpPortOpen, syncBackgroundAutostart } from '../core/fccAutoStart.mjs';
+import {
+  ensureRuntimeOpenCodePlugin,
+  inspectRuntimePluginStatus,
+  removeRuntimeOpenCodePlugin,
+} from '../core/runtimePlugin.mjs';
 import {
   DesktopPatcherError,
   applyDesktopPatch,
@@ -31,7 +36,11 @@ import {
   validateOpenCodeConfig,
 } from '../core/opencodeCli.mjs';
 import { PROVIDER_PRESETS, buildModelsFromFetched, inferApiFormat } from '../core/presets.mjs';
-import { fetchRemoteModels, testProviderConnection } from '../core/providerClient.mjs';
+import {
+  fetchRemoteModels,
+  probeProviderModelsHealth,
+  testProviderConnection,
+} from '../core/providerClient.mjs';
 import { syncAllProviders, syncProvider } from '../core/providerSync.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -182,8 +191,14 @@ export function createWebServer({
   async function handleApi(req, res, pathname, parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1')) {
     const method = req.method ?? 'GET';
 
+    if (method === 'GET' && pathname === '/api/health') {
+      sendJson(res, 200, { ok: true, service: 'opencode-configurer', pid: process.pid });
+      return;
+    }
+
     if (method === 'GET' && pathname === '/api/state') {
-      const [state, backups, desktopPatch, badgeFont] = await Promise.all([
+      const runtimeOpts = codexOps?.paths ?? (store?.paths ? { configDir: store.paths.configDir } : {});
+      const [state, backups, desktopPatch, badgeFont, runtimePlugin] = await Promise.all([
         store.loadState(),
         store.listBackups(),
         inspectDesktopPatch(desktopAsarPath).catch(() => ({
@@ -197,16 +212,37 @@ export function createWebServer({
           fontInstalled: false,
           desktopFontActive: false,
         })),
+        inspectRuntimePluginStatus(runtimeOpts).catch(() => ({
+          installed: false,
+          autostartEnabled: false,
+        })),
       ]);
       const codexStatus = await getCodexStatusFn(state).catch(() => null);
       sendJson(res, 200, {
         ...state,
         desktopPatch,
         badgeFont,
+        runtimePlugin,
         codexStatus,
         presets: PROVIDER_PRESETS,
         backupsCount: backups.length,
       });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/runtime-plugin') {
+      const body = await readJsonBody(req);
+      const runtimeOpts = codexOps?.paths ?? (store?.paths ? { configDir: store.paths.configDir } : {});
+      const enable = body.enable !== false;
+      const pluginRes = enable
+        ? await ensureRuntimeOpenCodePlugin({ bridgePort, paths: runtimeOpts })
+        : await removeRuntimeOpenCodePlugin(runtimeOpts);
+      let autostartRes = null;
+      if (body.disableAutostart === true) {
+        autostartRes = await syncBackgroundAutostart({ enable: false, ...runtimeOpts }).catch(() => null);
+      }
+      const runtimePlugin = await inspectRuntimePluginStatus(runtimeOpts).catch(() => null);
+      sendJson(res, 200, { ok: true, pluginRes, autostartRes, runtimePlugin });
       return;
     }
 
@@ -488,6 +524,82 @@ export function createWebServer({
         freeCount: remote.models.filter((m) => m.pricingTier === 'free').length,
         paidCount: remote.models.filter((m) => m.pricingTier === 'paid').length,
         syncedModels: syncResult?.updatedModels ?? 0,
+        validation,
+      });
+      return;
+    }
+
+    const healthCheckMatch = pathname.match(/^\/api\/providers\/([^/]+)\/health-check$/);
+    if (method === 'POST' && healthCheckMatch) {
+      const providerId = decodeURIComponent(healthCheckMatch[1]);
+      const body = await readJsonBody(req);
+      const current = await store.loadState();
+      const provider = current.providers[providerId];
+      if (!provider) {
+        throw new HttpError(404, `Provider "${providerId}" not found.`);
+      }
+      if (!provider.baseURL) {
+        throw new HttpError(400, `Provider "${providerId}" has no baseURL configured.`);
+      }
+      const allModels = Object.values(provider.models ?? {});
+      const targets =
+        body.includeDisabled === true ? allModels : allModels.filter((m) => !m.disabled);
+      const apiKey = await store.getResolvedApiKey(providerId);
+      const probe = await probeProviderModelsHealth({
+        baseURL: provider.baseURL,
+        apiKey,
+        apiFormat: provider.apiFormat || 'openai',
+        models: targets,
+        timeoutMs: Number(body.timeoutMs) || 8000,
+        concurrency: Number(body.concurrency) || 5,
+        fetchImpl,
+      });
+
+      const checkedAt = new Date().toISOString();
+      if (probe.results.length > 0) {
+        await store.saveProviderModelsMetadata(
+          providerId,
+          probe.results.map((r) => ({
+            modelID: r.modelID,
+            healthStatus: r.status,
+            healthError: r.error,
+            healthCheckedAt: checkedAt,
+          }))
+        );
+      }
+
+      const brokenAliases = probe.results
+        .filter((r) => r.status === 'timeout' || r.status === 'dead')
+        .map((r) => r.alias);
+
+      let disabledCount = 0;
+      let validation = { checked: false, ok: true, rolledBack: false };
+      if (body.disableUnhealthy === true && brokenAliases.length > 0) {
+        const vis = await store.setModelsVisibility({
+          providerId,
+          scope: 'model',
+          aliases: brokenAliases,
+          enabled: false,
+          persistRule: false,
+        });
+        disabledCount = vis.updatedModels ?? brokenAliases.length;
+        validation = await runOptionalValidation(vis.backup);
+        if (!validation.ok) {
+          sendJson(res, 422, {
+            error: `OpenCode config validation failed: ${validation.error}`,
+            validation,
+          });
+          return;
+        }
+        await reloadConfig().catch(() => {});
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        providerId,
+        ...probe,
+        brokenAliases,
+        disabledCount,
         validation,
       });
       return;

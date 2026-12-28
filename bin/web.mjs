@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
+import { createBackgroundSyncController } from '../src/core/backgroundSync.mjs';
 import { readStoredCodexCredentials } from '../src/core/codexAuth.mjs';
 import {
   ensureCodexBridgeRunning,
@@ -7,9 +8,8 @@ import {
   startCodexBridge,
 } from '../src/core/codexBridge.mjs';
 import { createConfigStore } from '../src/core/configStore.mjs';
-import { ensureFccServerRunning, isTcpPortOpen, syncOpenCodeFccHooks } from '../src/core/fccAutoStart.mjs';
-import { listOpenCodeCatalogModels, reloadOpenCodeConfig } from '../src/core/opencodeCli.mjs';
-import { syncAllProviders } from '../src/core/providerSync.mjs';
+import { isTcpPortOpen } from '../src/core/fccAutoStart.mjs';
+import { ensureRuntimeOpenCodePlugin } from '../src/core/runtimePlugin.mjs';
 import { createWebServer, listenOnAvailablePort } from '../src/web/server.mjs';
 
 function openInBrowser(url) {
@@ -27,6 +27,27 @@ async function main() {
   const requestedPort = Number(process.env.PORT) || 3847;
   const bridgePort = resolveCodexBridgePort();
   const store = createConfigStore();
+
+  if (!args.has('--multi') && (await isTcpPortOpen('127.0.0.1', requestedPort, 250))) {
+    try {
+      const existingRes = await fetch(`http://127.0.0.1:${requestedPort}/api/health`, {
+        signal: AbortSignal.timeout(800),
+      });
+      if (existingRes.ok) {
+        const info = await existingRes.json().catch(() => null);
+        if (info?.service === 'opencode-configurer') {
+          const existingUrl = `http://127.0.0.1:${requestedPort}`;
+          console.log(`OpenCode Configurer Web UI is already running at ${existingUrl}`);
+          if (!args.has('--no-open')) {
+            openInBrowser(existingUrl);
+          }
+          return;
+        }
+      }
+    } catch {
+      // Port is occupied by another service; fall through to available port.
+    }
+  }
 
   let bridgeServer = null;
   const ensureInProcessCodexBridge = async () => {
@@ -49,6 +70,7 @@ async function main() {
     store,
     codexOps: { bridgePort, ensureBridge: ensureInProcessCodexBridge },
   });
+  await ensureRuntimeOpenCodePlugin({ bridgePort }).catch(() => {});
   const port = await listenOnAvailablePort(server, requestedPort, '127.0.0.1');
   const url = `http://127.0.0.1:${port}`;
 
@@ -56,41 +78,24 @@ async function main() {
   if (bridgeServer?.listening) {
     console.log(`ChatGPT Codex bridge running at http://127.0.0.1:${bridgePort}/v1`);
   }
-  console.log('Press Ctrl+C to stop the server.');
+  console.log('Press Ctrl+C to stop once finished configuring — the OpenCode runtime plugin handles boots & local bridges automatically.');
 
   if (!args.has('--no-open')) {
     openInBrowser(url);
   }
 
-  // Keep providers, shims, and catalog deduplication automatically synced while web app is running
-  let firstBgSyncDone = false;
-  const runBgSync = async () => {
-    try {
-      await syncOpenCodeFccHooks().catch(() => null);
-      await ensureFccServerRunning({ waitReadyMs: 1500 }).catch(() => null);
-      await ensureInProcessCodexBridge().catch(() => ensureCodexBridgeRunning({ waitReadyMs: 1500 }));
-      const res = await syncAllProviders({ store, onlyIfEnabled: true, timeoutMs: 7000 });
-      const providersChanged = res.addedCount > 0 || res.removedCount > 0 || res.updatedCount > 0;
-      let dedupChanged = false;
-      if (!firstBgSyncDone || providersChanged) {
-        const catalog = await listOpenCodeCatalogModels({ timeoutMs: 25000 }).catch(() => null);
-        if (catalog?.byProvider) {
-          const dedupRes = await store
-            .syncDesktopLabels({ catalogModelsByProvider: catalog.byProvider })
-            .catch(() => null);
-          dedupChanged = (dedupRes?.updatedFiles?.length ?? 0) > 0;
-        }
-      }
-      firstBgSyncDone = true;
-      if (providersChanged || dedupChanged) {
-        await reloadOpenCodeConfig().catch(() => {});
-      }
-    } catch {
-      // Ignore background sync failures; user retries next interval.
-    }
-  };
-  setTimeout(runBgSync, 5000).unref();
-  setInterval(runBgSync, 10 * 60 * 1000).unref();
+  // Keep providers, shims, and catalog deduplication automatically synced without interrupting active sessions
+  const bgSync = createBackgroundSyncController({
+    store,
+    ensureCodexBridgeFn: () =>
+      ensureInProcessCodexBridge().catch(() => ensureCodexBridgeRunning({ waitReadyMs: 1500 })),
+  });
+  const intervalMs = Math.max(
+    60_000,
+    Number(process.env.OPENCODE_CONFIGURER_SYNC_INTERVAL_MS) || 15 * 60 * 1000
+  );
+  setTimeout(() => void bgSync.runCycle(), 5000).unref();
+  setInterval(() => void bgSync.runCycle(), intervalMs).unref();
 }
 
 main().catch((err) => {

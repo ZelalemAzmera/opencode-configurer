@@ -6,15 +6,15 @@ function mergeModelWithExisting(remoteModel, existing) {
     return remoteModel;
   }
 
-  const natures = Array.from(
-    new Set([
-      ...(Array.isArray(remoteModel.natures) ? remoteModel.natures.filter((n) => n !== 'text') : []),
-      ...(Array.isArray(existing.natures) ? existing.natures.filter((n) => n !== 'text') : []),
-    ])
-  );
-  if (natures.length === 0) {
-    natures.push('text');
-  }
+  // Preserve existing nature order first so repeated syncs never oscillate label strings.
+  const combined = [
+    ...(Array.isArray(existing.natures) ? existing.natures : []),
+    ...(Array.isArray(remoteModel.natures) ? remoteModel.natures : []),
+  ]
+    .map((n) => String(n ?? '').trim().toLowerCase())
+    .filter(Boolean);
+  const nonText = Array.from(new Set(combined.filter((n) => n !== 'text')));
+  const natures = nonText.length > 0 ? nonText : ['text'];
 
   const pricingTier =
     remoteModel.pricingTier && remoteModel.pricingTier !== 'unknown'
@@ -45,13 +45,14 @@ function mergeModelWithExisting(remoteModel, existing) {
 export async function syncProvider({
   store,
   providerId,
+  cachedProvider = null,
+  cachedApiKey = undefined,
   fetchImpl = globalThis.fetch,
   probeUnknown = true,
   maxProbe = 15,
   timeoutMs = 8000,
 } = {}) {
-  const state = await store.loadState();
-  const provider = state?.providers?.[providerId];
+  const provider = cachedProvider ?? (await store.loadState())?.providers?.[providerId];
   if (!provider) {
     return {
       providerId,
@@ -81,7 +82,8 @@ export async function syncProvider({
     };
   }
 
-  const apiKey = await store.getResolvedApiKey(providerId);
+  const apiKey =
+    cachedApiKey !== undefined ? cachedApiKey : await store.getResolvedApiKey(providerId);
   const remote = await fetchRemoteModels({
     baseURL: provider.baseURL,
     apiKey,
@@ -167,8 +169,11 @@ export async function syncProvider({
       outputLimit: existing.limit?.output ?? rm.outputLimit,
       tools: existing.tools ?? rm.tools,
       reasoning: Boolean(existing.reasoning || rm.reasoning),
-      reasoningField: existing.raw?.compatibility?.reasoningField || 'reasoning_content',
-      enableThinkingParam: Boolean(existing.raw?.body?.chat_template_kwargs?.enable_thinking),
+      reasoningField:
+        existing.reasoningField || existing.raw?.compatibility?.reasoningField || 'reasoning_content',
+      enableThinkingParam: Boolean(
+        existing.enableThinkingParam ?? existing.raw?.body?.chat_template_kwargs?.enable_thinking
+      ),
       meta: {
         pricingTier: rm.pricingTier,
         priceSummary: rm.priceSummary,
@@ -201,6 +206,7 @@ export async function syncProvider({
     added: reconcileRes.added,
     updated: reconcileRes.updated,
     removed: reconcileRes.removed,
+    activeChanged: reconcileRes.activeChanged ?? 0,
     addedIds,
     removedIds,
     error: null,
@@ -242,6 +248,7 @@ export async function syncAllProviders({
         syncProvider({
           store,
           providerId: provider.id,
+          cachedProvider: provider,
           fetchImpl,
           probeUnknown,
           maxProbe: maxProbePerProvider,
@@ -270,6 +277,10 @@ export async function syncAllProviders({
   const addedCount = results.reduce((sum, r) => sum + (r.added ?? 0), 0);
   const removedCount = results.reduce((sum, r) => sum + (r.removed ?? 0), 0);
   const updatedCount = results.reduce((sum, r) => sum + (r.updated ?? 0), 0);
+  const activeChangedCount = results.reduce(
+    (sum, r) => sum + (r.activeChanged ?? 0),
+    0
+  );
 
   return {
     ok: true,
@@ -279,6 +290,7 @@ export async function syncAllProviders({
     addedCount,
     removedCount,
     updatedCount,
+    activeChangedCount,
     results,
     timestamp,
   };

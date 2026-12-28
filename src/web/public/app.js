@@ -492,12 +492,24 @@ function renderSummaryBar(data) {
             ? `<button id="btn-apply-desktop-patch" class="btn btn-sm btn-primary" type="button" title="Patch OpenCode Desktop to show native pill tags (Free, Paid, Thinking, Vision, ...), Free/Paid toggles, and automatic model sync + rule enforcement"><span class="btn-label">${dp.legacyPatched ? 'Upgrade Native Desktop Pills' : 'Enable Native Desktop Pills'}</span></button>`
             : `<span class="badge badge-amber" title="Installed OpenCode Desktop bundle layout could not be matched">Desktop UI Patch: Unsupported</span>`;
 
+  const rp = data.runtimePlugin;
+  const runtimeControls = rp
+    ? rp.installed
+      ? `<span class="badge badge-green" title="OpenCode self-healing plugin active (${escapeHtml(rp.pluginPath || '')}): keeps NVIDIA NIM & custom providers restored after cold boots and auto-starts local FCC/Codex bridges without keeping this Web UI open">Runtime Guard: Active</span>${
+          rp.autostartEnabled
+            ? `<button id="btn-disable-autostart" class="btn btn-sm" type="button" title="Remove always-on login startup script for Web UI (Runtime Guard keeps bridges working automatically)"><span class="btn-label">Disable Login Daemon</span></button>`
+            : ''
+        }`
+      : `<button id="btn-install-runtime-plugin" class="btn btn-sm btn-primary" type="button" title="Install OpenCode runtime plugin so configured providers & local bridges stay active after reboot without keeping Web UI open"><span class="btn-label">Enable Runtime Guard</span></button>`
+    : '';
+
   $('summary-bar').innerHTML = `
     <div class="stat-pill"><strong>${providers.length}</strong> custom provider(s)</div>
     <div class="stat-pill"><strong>${globalActiveCount}/${modelCount}</strong> active</div>
     <div class="stat-pill">Default: <strong>${escapeHtml(data.defaultModel || 'none')}</strong></div>
     <div class="stat-pill">Backups: <strong>${data.backupsCount}</strong></div>
     ${patchControls}
+    ${runtimeControls}
     ${
       providers.length > 0
         ? `
@@ -567,6 +579,8 @@ function buildModelSearchHaystack(m) {
     m.priceSummary || '',
     ...natures,
     ...synonyms,
+    m.healthStatus || '',
+    m.healthStatus === 'dead' || m.healthStatus === 'timeout' ? 'unhealthy broken' : '',
     m.disabled ? 'hidden disabled off' : 'active enabled on',
     m.tools ? 'tools function-calling' : '',
   ]
@@ -673,6 +687,12 @@ function renderProviderModelsRows(p, defaultModel, filterText = '', tierFilter =
       if (m.limit?.context) caps.push(`${Math.round(m.limit.context / 1000)}k ctx`);
       if (m.limit?.output) caps.push(`${Math.round(m.limit.output / 1000)}k out`);
       if (m.tools) caps.push('tools');
+      const healthBadge =
+        m.healthStatus === 'timeout'
+          ? `<span class="badge badge-danger" title="${escapeHtml(m.healthError || 'Timed out waiting for headers')}">Timeout</span>`
+          : m.healthStatus === 'dead'
+            ? `<span class="badge badge-danger" title="${escapeHtml(m.healthError || 'Endpoint returned 404/410')}">Dead</span>`
+            : '';
       const target = m.modelID !== m.alias ? ` → ${m.modelID}` : '';
 
       return `
@@ -682,6 +702,7 @@ function renderProviderModelsRows(p, defaultModel, filterText = '', tierFilter =
               <strong>${escapeHtml(m.displayName || m.name)}</strong>
               ${isDefault ? `<span class="badge badge-green">${SVG_ICONS.star}Default</span>` : ''}
               ${m.disabled ? `<span class="badge badge-amber">Hidden</span>` : ''}
+              ${healthBadge}
               ${tierBadge}
               ${natureBadges}
               ${caps.map((c) => `<span class="badge">${escapeHtml(c)}</span>`).join('')}
@@ -907,6 +928,7 @@ function renderProvidersView(data) {
                       <button class="btn btn-sm" data-act="refresh-meta" data-pid="${escapeHtml(p.id)}" title="Detect Free/Paid & model types from /models"><span class="btn-label">Detect Tags</span></button>
                       <button class="btn btn-sm" data-act="add-model" data-pid="${escapeHtml(p.id)}">+ Add Model</button>
                       <button class="btn btn-sm" data-act="test-provider" data-pid="${escapeHtml(p.id)}"><span class="btn-label">Test</span></button>
+                      <button class="btn btn-sm" data-act="health-check-provider" data-pid="${escapeHtml(p.id)}" title="Probe active models for 404/410 dead or header-timeout endpoints"><span class="btn-label">Check Health</span></button>
                       <button class="btn btn-sm" data-act="edit-auth" data-pid="${escapeHtml(p.id)}">Auth</button>
                       <button class="btn btn-sm btn-danger" data-act="del-provider" data-pid="${escapeHtml(p.id)}">Delete</button>
                     `
@@ -1688,6 +1710,42 @@ function setupEvents() {
       return;
     }
 
+    const installRpBtn = e.target.closest('#btn-install-runtime-plugin');
+    if (installRpBtn && state.app) {
+      setButtonBusy(installRpBtn, true, 'Enabling...');
+      try {
+        await api('/api/runtime-plugin', {
+          method: 'POST',
+          body: JSON.stringify({ enable: true, disableAutostart: true }),
+        });
+        toast('Runtime Guard installed: OpenCode keeps providers & local bridges active on boot with Web UI closed.');
+        await refreshState();
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        setButtonBusy(installRpBtn, false, '', 'Enable Runtime Guard');
+      }
+      return;
+    }
+
+    const disableAutoBtn = e.target.closest('#btn-disable-autostart');
+    if (disableAutoBtn && state.app) {
+      setButtonBusy(disableAutoBtn, true, 'Removing...');
+      try {
+        await api('/api/runtime-plugin', {
+          method: 'POST',
+          body: JSON.stringify({ enable: true, disableAutostart: true }),
+        });
+        toast('Removed always-on login Web UI daemon; Runtime Guard handles OpenCode boots directly.');
+        await refreshState();
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        setButtonBusy(disableAutoBtn, false, '', 'Disable Login Daemon');
+      }
+      return;
+    }
+
     const patchBtn = e.target.closest('#btn-apply-desktop-patch');
     if (patchBtn && state.app) {
       setButtonBusy(patchBtn, true, 'Patching...');
@@ -2083,6 +2141,56 @@ function setupEvents() {
         await refreshState();
       } catch (err) {
         toast(err.message, 'err');
+      }
+      return;
+    }
+
+    if (act === 'health-check-provider') {
+      const p = state.app.providers[btn.dataset.pid];
+      if (!p) return;
+      const origText = (btn.querySelector('.btn-label')?.textContent ?? btn.textContent).trim();
+      setButtonBusy(btn, true, 'Checking...');
+      try {
+        const res = await api(`/api/providers/${encodeURIComponent(p.id)}/health-check`, {
+          method: 'POST',
+          body: JSON.stringify({ timeoutMs: 8000, disableUnhealthy: false }),
+        });
+        const s = res.summary || {};
+        const broken = (res.results || []).filter(
+          (r) => r.status === 'timeout' || r.status === 'dead'
+        );
+        if (broken.length > 0) {
+          const preview = broken
+            .slice(0, 5)
+            .map((r) => `• ${r.alias} (${r.status === 'timeout' ? 'Timed out >8s' : r.error})`)
+            .join('\n');
+          const more = broken.length > 5 ? `\n...and ${broken.length - 5} more` : '';
+          if (
+            confirm(
+              `${p.name}: ${s.healthy} healthy, ${s.timeout} timed out, ${s.dead} dead (404/410).\n\n${preview}${more}\n\nHide those ${broken.length} dead/hanging model(s) in OpenCode so sessions won't stall?`
+            )
+          ) {
+            await api(`/api/providers/${encodeURIComponent(p.id)}/visibility`, {
+              method: 'POST',
+              body: JSON.stringify({
+                scope: 'model',
+                aliases: broken.map((r) => r.alias),
+                enabled: false,
+                persistRule: false,
+              }),
+            });
+            toast(`${p.name}: Hidden ${broken.length} dead/hanging model(s) & refreshed.`);
+          } else {
+            toast(`${p.name}: ${s.healthy} healthy · ${s.timeout} timeout · ${s.dead} dead.`, 'err');
+          }
+        } else {
+          toast(`${p.name}: All ${s.healthy}/${s.total} active model(s) responded healthy!`);
+        }
+        await refreshState();
+      } catch (err) {
+        toast(`${p.name}: ${err.message}`, 'err');
+      } finally {
+        setButtonBusy(btn, false, '', origText || 'Check Health');
       }
       return;
     }
